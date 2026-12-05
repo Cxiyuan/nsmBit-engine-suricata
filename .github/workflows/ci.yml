@@ -1,0 +1,31 @@
+name: Engine CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-ci:
+    name: engine-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run engine CI entrypoint
+        run: |
+          if [ ! -f ci.sh ]; then
+            echo "::error::ci.sh missing; add real engine tests before merging."
+            exit 1
+          fi
+          bash ci.sh
