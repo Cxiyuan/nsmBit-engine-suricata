@@ -1,0 +1,88 @@
+%YAML 1.1
+---
+# nsmBit engine-suricata configuration.
+#
+# Data-plane output is intentionally limited to the native nsmbit-alert
+# plugin.  Every standard output (fast/eve/other) and file-store is disabled;
+# the plugin appends one EVE-compatible alert line per matching rule to
+# ${SPOOL_DIR}/alerts.jsonl.  Suricata's own console log remains available for
+# engine/control diagnostics and is not an alert source.
+
+vars:
+  address-groups:
+    HOME_NET: "[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
+    EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: 21
+    GENEVE_PORTS: 6081
+    VXLAN_PORTS: 4789
+    TEREDO_PORTS: 3544
+
+default-log-dir: /var/log/suricata
+
+stats:
+  # No stats logger is configured below; this also prevents a stats file from
+  # being produced as a side effect.
+  enabled: no
+
+# Native output plugin.  The plugin is built from the matching 8.0.8 source in
+# the image build and is the only data-plane alert producer.
+plugins:
+  - /usr/lib/suricata/plugins/nsmbit-alert.so
+
+default-rule-path: /etc/suricata/rules
+rule-files:
+  - local.rules
+
+# Needed so rule classtype -> alert.category/severity are resolved from the
+# official classification table instead of yielding an empty category.
+classification-file: /etc/suricata/classification.config
+reference-config-file: /etc/suricata/reference.config
+
+outputs:
+  # Disabled explicitly so a config inspection shows the intent: no standard
+  # EVE, fast or file-store output, and therefore no second alert stream.
+  - fast:
+      enabled: no
+  - eve-log:
+      enabled: no
+  - file-store:
+      enabled: no
+
+logging:
+  default-log-level: notice
+  # Console only; no Engine control log files are written.
+  outputs:
+    - console:
+        enabled: yes
+
+stream:
+  memcap: 64mb
+  checksum-validation: yes
+  inline: no
+  reassembly:
+    memcap: 256mb
+    depth: 1mb
+    toserver-chunk-size: 2560
+    toclient-chunk-size: 2560
+    randomize-chunk-size: yes

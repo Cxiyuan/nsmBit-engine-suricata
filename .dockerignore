@@ -1,0 +1,10 @@
+# Keep the build context limited to files the images need.
+.git
+.gitignore
+.github
+ci.sh
+tests
+**/*.md
+**/__pycache__
+**/*.pyc
+build

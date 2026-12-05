@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Verify engine-suricata spool output against the product contract.
+
+Runs on the GitHub Actions host with the repository's Python standard library
+only (no container, no network):
+
+    python3 tests/verify_alerts.py \
+        --case basic \
+        --spool  tests/out/engine-basic/spool \
+        --logdir tests/out/engine-basic/logs \
+        --manifest tests/fixtures/generated/manifest.json \
+        --bucket nsmbit-suricata-alerts --prefix suricata/
+
+It asserts, per 01-需求说明.md §16 and 02-功能规划.md 附 E:
+  * only alerts.jsonl is a data-plane output; no EVE/fast/stats/http/dns/tls/
+    flow/fileinfo/anomaly/unified2 files exist in the Suricata log directory;
+  * exactly the expected number of lines, each event_type=alert, schema
+    complete and EVE-alert compatible;
+  * no payload-less alert creates an object; payload alerts carry a pending
+    upload_status and a consistent bucket/key/s3 path;
+  * each payload object is byte-identical to the expected current-packet
+    application payload (including >4 KiB jumbo and stream-current-packet);
+  * same-packet multi alerts share one object with distinct event ids;
+  * retransmitted/out-of-order packets are independent, never concatenated;
+  * spool contains no unexpected files and no temporary payload files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import sys
+from collections import Counter
+
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+EVENT_ID_RE = re.compile(r"^[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
+TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}[+-][0-9]{4}$")
+FORBIDDEN_LOG_RE = re.compile(
+    r"^(eve|fast|stats|http|dns|tls|flow|fileinfo|anomaly|unified2|alert|pcap)",
+    re.IGNORECASE,
+)
+ALLOWED_LOG_RE = re.compile(r"^suricata\.log(?:\.[0-9]+)?$")
+ALLOWED_SPOOL = {"alerts.jsonl", "payloads", ".plugin-ready"}
+TEST_NET = [
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+]
+TOP_REQUIRED = [
+    "timestamp",
+    "event_type",
+    "src_ip",
+    "src_port",
+    "dest_ip",
+    "dest_port",
+    "proto",
+    "flow_id",
+    "direction",
+    "pcap_cnt",
+    "schema_version",
+    "event_id",
+    "payload_size",
+    "upload_status",
+    "alert",
+]
+ALERT_REQUIRED = [
+    "gid",
+    "signature_id",
+    "rev",
+    "signature",
+    "category",
+    "severity",
+    "action",
+]
+
+
+def fail(message: str) -> "NoReturn":
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def read_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        fail(f"missing file: {path}")
+    except json.JSONDecodeError as exc:
+        fail(f"{path} is not valid JSON: {exc}")
+
+
+def read_alerts(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data and not data.endswith(b"\n"):
+        fail(f"{path} does not end with a newline (possible partial write)")
+    if b"\x00" in data:
+        fail(f"{path} contains NUL bytes")
+    alerts = []
+    for number, raw in enumerate(data.splitlines(), start=1):
+        if not raw.strip():
+            fail(f"{path}:{number}: blank line in JSONL output")
+        try:
+            item = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            fail(f"{path}:{number}: invalid JSON line: {exc}")
+        if not isinstance(item, dict):
+            fail(f"{path}:{number}: JSON line is not an object")
+        alerts.append(item)
+    return alerts
+
+
+def require(mapping: dict, key: str, ctx: str):
+    if key not in mapping:
+        fail(f"{ctx}: missing required field '{key}'")
+    return mapping[key]
+
+
+def is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
+    ctx = f"alerts.jsonl line {number}"
+    for key in TOP_REQUIRED:
+        require(item, key, ctx)
+    if item["event_type"] != "alert":
+        fail(f"{ctx}: event_type must be 'alert', got {item['event_type']!r}")
+    schema = item["schema_version"]
+    if schema != "1" and schema != 1:
+        fail(f"{ctx}: schema_version must be '1', got {schema!r}")
+    event_id = item["event_id"]
+    if not isinstance(event_id, str) or not EVENT_ID_RE.match(event_id):
+        fail(f"{ctx}: event_id does not match <epoch_usec>-<flow_id>-<sid>-<rev>-<seq>: {event_id!r}")
+    if not isinstance(item["timestamp"], str) or not TIMESTAMP_RE.match(item["timestamp"]):
+        fail(f"{ctx}: timestamp is not ISO-8601 with microseconds and offset: {item['timestamp']!r}")
+    for key in ("src_ip", "dest_ip"):
+        value = item[key]
+        if not isinstance(value, str):
+            fail(f"{ctx}: {key} must be a string")
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            fail(f"{ctx}: {key} is not an IP address: {value!r}")
+        if not any(address in network for network in TEST_NET):
+            fail(f"{ctx}: {key} is not TEST-NET traffic: {value}")
+    for key in ("src_port", "dest_port"):
+        if not is_int(item[key]) or not (0 <= item[key] <= 65535):
+            fail(f"{ctx}: {key} must be an integer port")
+    if item["proto"] not in {"TCP", "UDP"}:
+        fail(f"{ctx}: proto must be TCP or UDP, got {item['proto']!r}")
+    if not is_int(item["flow_id"]) or item["flow_id"] < 0:
+        fail(f"{ctx}: flow_id must be a non-negative integer")
+    if "tx_id" in item and (not is_int(item["tx_id"]) or item["tx_id"] < 0):
+        fail(f"{ctx}: tx_id must be a non-negative integer when present")
+    if item["direction"] not in {"to_server", "to_client", "unknown"}:
+        fail(f"{ctx}: direction must be to_server/to_client/unknown, got {item['direction']!r}")
+    if not is_int(item["pcap_cnt"]) or item["pcap_cnt"] < 0:
+        fail(f"{ctx}: pcap_cnt must be a non-negative integer in pcap mode")
+    size = item["payload_size"]
+    if not is_int(size) or size < 0:
+        fail(f"{ctx}: payload_size must be a non-negative integer")
+    status = item["upload_status"]
+    if status not in {"pending", "uploaded", "failed", "no_payload"}:
+        fail(f"{ctx}: invalid upload_status {status!r}")
+    alert = item["alert"]
+    if not isinstance(alert, dict):
+        fail(f"{ctx}: alert must be an object")
+    for key in ALERT_REQUIRED:
+        require(alert, key, ctx + ".alert")
+    if not is_int(alert["gid"]) or alert["gid"] < 1:
+        fail(f"{ctx}.alert: gid must be a positive integer")
+    if not is_int(alert["signature_id"]) or alert["signature_id"] <= 0:
+        fail(f"{ctx}.alert: signature_id must be a positive integer")
+    if not is_int(alert["rev"]) or alert["rev"] < 1:
+        fail(f"{ctx}.alert: rev must be a positive integer")
+    if not isinstance(alert["signature"], str) or not alert["signature"]:
+        fail(f"{ctx}.alert: signature must be a non-empty string")
+    if not isinstance(alert["category"], str) or not alert["category"]:
+        fail(f"{ctx}.alert: category must be a non-empty string")
+    if not is_int(alert["severity"]) or not (1 <= alert["severity"] <= 3):
+        fail(f"{ctx}.alert: severity must be 1..3")
+    if not isinstance(alert["action"], str) or not alert["action"]:
+        fail(f"{ctx}.alert: action must be a non-empty string")
+
+    if size == 0:
+        if status != "no_payload":
+            fail(f"{ctx}: zero-length payload must use upload_status=no_payload, got {status!r}")
+        for key in ("payload_id", "payload_sha256", "minio_bucket", "minio_key", "payload_minio_path"):
+            if key in item:
+                fail(f"{ctx}: no_payload alert must omit '{key}'")
+    else:
+        if status != "pending":
+            fail(f"{ctx}: alert written by the engine must be pending, got {status!r}")
+        payload_id = item.get("payload_id")
+        if not isinstance(payload_id, str) or not SHA_RE.match(payload_id):
+            fail(f"{ctx}: payload_id must be a lowercase sha256")
+        if "payload_sha256" in item:
+            payload_sha256 = item["payload_sha256"]
+            if not isinstance(payload_sha256, str) or not SHA_RE.match(payload_sha256):
+                fail(f"{ctx}: payload_sha256 must be a lowercase sha256")
+            if payload_sha256 != payload_id:
+                fail(
+                    f"{ctx}: payload_sha256 {payload_sha256!r} disagrees with "
+                    f"payload_id {payload_id!r}"
+                )
+        if item.get("minio_bucket") != bucket:
+            fail(f"{ctx}: minio_bucket must be {bucket!r}, got {item.get('minio_bucket')!r}")
+        expected_key = f"{prefix}{payload_id}"
+        if item.get("minio_key") != expected_key:
+            fail(f"{ctx}: minio_key must be {expected_key!r}, got {item.get('minio_key')!r}")
+        expected_path = f"s3://{bucket}/{expected_key}"
+        if item.get("payload_minio_path") != expected_path:
+            fail(f"{ctx}: payload_minio_path must be {expected_path!r}, got {item.get('payload_minio_path')!r}")
+
+
+def load_objects(payload_dir: str) -> dict[str, bytes]:
+    if not os.path.isdir(payload_dir):
+        return {}
+    objects = {}
+    for name in sorted(os.listdir(payload_dir)):
+        path = os.path.join(payload_dir, name)
+        if os.path.isdir(path):
+            fail(f"payloads directory contains an unexpected subdirectory: {name}")
+        if not SHA_RE.match(name):
+            fail(f"payloads directory contains a non-sha256 entry (temp file or leak): {name}")
+        with open(path, "rb") as handle:
+            data = handle.read()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != name:
+            fail(f"payload object {name} has sha256 {actual}; content-addressing is broken")
+        objects[name] = data
+    return objects
+
+
+def check_log_dir(logdir: str) -> None:
+    if not os.path.isdir(logdir):
+        fail(f"log directory is missing: {logdir}")
+    for root, _dirs, files in os.walk(logdir):
+        for name in files:
+            if FORBIDDEN_LOG_RE.match(name):
+                fail(f"forbidden data-plane output present: {os.path.join(root, name)}")
+            if not ALLOWED_LOG_RE.match(name):
+                fail(f"unexpected Suricata log file: {os.path.join(root, name)}")
+
+
+def check_ready_marker(spool: str, bucket: str, prefix: str) -> None:
+    """The plugin's control-plane readiness marker must describe this run.
+
+    It is not a data-plane alert source, but it proves the plugin initialized
+    with the expected spool/bucket/prefix before any alert was written.
+    """
+    path = os.path.join(spool, ".plugin-ready")
+    if not os.path.isfile(path):
+        fail(f"missing plugin readiness marker: {path}")
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                if "=" not in line:
+                    fail(f"{path}: malformed readiness line: {line!r}")
+                key, value = line.split("=", 1)
+                values[key] = value
+    except UnicodeDecodeError as exc:
+        fail(f"{path}: not valid UTF-8: {exc}")
+    if values.get("schema_version") != "1":
+        fail(f"{path}: schema_version must be 1, got {values.get('schema_version')!r}")
+    if values.get("bucket") != bucket:
+        fail(f"{path}: bucket must be {bucket!r}, got {values.get('bucket')!r}")
+    normalized_prefix = prefix.strip("/")
+    if values.get("prefix") != normalized_prefix:
+        fail(
+            f"{path}: prefix must be the normalized {normalized_prefix!r}, "
+            f"got {values.get('prefix')!r}"
+        )
+    if not values.get("suricata_version"):
+        fail(f"{path}: suricata_version is missing")
+    if not values.get("spool", "").startswith("/"):
+        fail(f"{path}: spool must be an absolute path, got {values.get('spool')!r}")
+    print(f"plugin readiness: {values}")
+
+
+def check_spool(spool: str, expect_any: bool) -> None:
+    if not os.path.isdir(spool):
+        fail(f"spool directory is missing: {spool}")
+    entries = set(os.listdir(spool))
+    unexpected = entries - ALLOWED_SPOOL
+    if unexpected:
+        fail(f"spool contains unexpected entries: {sorted(unexpected)}")
+    alerts = os.path.join(spool, "alerts.jsonl")
+    if expect_any and not os.path.isfile(alerts):
+        fail(f"expected alerts.jsonl in {spool}, but it is missing")
+    if os.path.exists(alerts) and not os.path.isfile(alerts):
+        fail(f"{alerts} is not a regular file")
+    payloads = os.path.join(spool, "payloads")
+    if os.path.exists(payloads) and not os.path.isdir(payloads):
+        fail(f"{payloads} is not a directory")
+    ready = os.path.join(spool, ".plugin-ready")
+    if os.path.exists(ready) and not os.path.isfile(ready):
+        fail(f"{ready} is not a regular file")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", required=True)
+    parser.add_argument("--spool", required=True)
+    parser.add_argument("--logdir", required=True)
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--prefix", required=True)
+    args = parser.parse_args(argv[1:])
+
+    manifest = read_json(args.manifest)
+    if args.case not in manifest["cases"]:
+        fail(f"case {args.case!r} is not present in the fixture manifest")
+    case = manifest["cases"][args.case]
+    payload_meta = manifest["payloads"]
+    expected_alerts = case["expect_alerts"]
+
+    check_spool(args.spool, bool(expected_alerts))
+    check_ready_marker(args.spool, args.bucket, args.prefix)
+    check_log_dir(args.logdir)
+
+    alerts = read_alerts(os.path.join(args.spool, "alerts.jsonl"))
+    if len(alerts) != len(expected_alerts):
+        fail(
+            f"case {args.case}: expected {len(expected_alerts)} alert line(s), "
+            f"got {len(alerts)}; lines={json.dumps(alerts, ensure_ascii=False)[:2000]}"
+        )
+    for index, item in enumerate(alerts, start=1):
+        validate_alert(item, index, args.bucket, args.prefix)
+
+    event_ids = [item["event_id"] for item in alerts]
+    if len(set(event_ids)) != len(event_ids):
+        fail(f"case {args.case}: duplicate event_id values: {event_ids}")
+
+    objects = load_objects(os.path.join(args.spool, "payloads"))
+    expected_shas: set[str] = set()
+    for item in expected_alerts:
+        payload_name = item["payload"]
+        if payload_name is None:
+            continue
+        meta = payload_meta[payload_name]
+        expected_shas.add(meta["sha256"])
+
+    actual_shas = set(objects)
+    if actual_shas != expected_shas:
+        fail(
+            f"case {args.case}: payload object set mismatch; "
+            f"missing={sorted(expected_shas - actual_shas)} extra={sorted(actual_shas - expected_shas)}"
+        )
+
+    for sha, data in objects.items():
+        matching = [meta for meta in payload_meta.values() if meta["sha256"] == sha]
+        if not matching:
+            fail(f"case {args.case}: object {sha} does not match any expected fixture payload")
+        meta = matching[0]
+        if len(data) != meta["size"]:
+            fail(f"case {args.case}: object {sha} size {len(data)} != expected {meta['size']}")
+        if base64.b64decode(meta["b64"]) != data:
+            fail(f"case {args.case}: object {sha} bytes differ from the expected fixture payload")
+
+    # Exact expected alert multiset: (sid, payload sha or None, ports, proto).
+    def alert_key(item: dict):
+        return (
+            item["alert"]["signature_id"],
+            item.get("payload_id"),
+            item["src_port"],
+            item["dest_port"],
+            item["proto"],
+        )
+
+    expected_counter: Counter = Counter()
+    for item in expected_alerts:
+        payload_name = item["payload"]
+        sha = payload_meta[payload_name]["sha256"] if payload_name else None
+        expected_counter[
+            (item["sid"], sha, item["src_port"], item["dst_port"], item["proto"])
+        ] += 1
+    actual_counter = Counter(alert_key(item) for item in alerts)
+    if actual_counter != expected_counter:
+        missing = expected_counter - actual_counter
+        extra = actual_counter - expected_counter
+        fail(
+            f"case {args.case}: unexpected alert multiset; "
+            f"missing={dict(missing)} extra={dict(extra)}"
+        )
+
+    by_sid: dict[int, list[dict]] = {}
+    for item in alerts:
+        by_sid.setdefault(item["alert"]["signature_id"], []).append(item)
+
+    # Payload alerts must reference the exact current-packet bytes.
+    for item in alerts:
+        if item["payload_size"] == 0:
+            continue
+        data = objects[item["payload_id"]]
+        if len(data) != item["payload_size"]:
+            fail(
+                f"event {item['event_id']}: payload_size {item['payload_size']} "
+                f"!= object size {len(data)}"
+            )
+        if hashlib.sha256(data).hexdigest() != item["payload_id"]:
+            fail(f"event {item['event_id']}: payload_id is not the object sha256")
+
+    sids = manifest["rules_sids"]
+    if args.case == "basic":
+        # Same packet, two rules: one shared content object, distinct events.
+        multi = by_sid.get(sids["multi_a"], []) + by_sid.get(sids["multi_b"], [])
+        if len(multi) != 2:
+            fail(f"basic: expected 2 same-packet alerts, got {len(multi)}")
+        if multi[0]["payload_id"] != multi[1]["payload_id"]:
+            fail("basic: same-packet alerts must share one content-addressed object")
+        if multi[0]["flow_id"] != multi[1]["flow_id"]:
+            fail("basic: same-packet alerts must share the flow_id")
+        if multi[0]["event_id"] == multi[1]["event_id"]:
+            fail("basic: same-packet alerts must have distinct event_id values")
+        if len({item["alert"]["signature_id"] for item in multi}) != 2:
+            fail("basic: same-packet alerts must come from two different sids")
+
+        # Retransmitted packet: two independent alerts, one object, no merge.
+        retx = by_sid.get(sids["retx"], [])
+        if len(retx) != 2:
+            fail(f"basic: expected 2 retransmission alerts, got {len(retx)}")
+        if len({item["event_id"] for item in retx}) != 2:
+            fail("basic: retransmission alerts must have distinct event_id values")
+        if len({item["payload_id"] for item in retx}) != 1:
+            fail("basic: identical retransmitted bytes must map to one content object")
+        retx_bytes = base64.b64decode(payload_meta["retx"]["b64"])
+        if objects[retx[0]["payload_id"]] != retx_bytes:
+            fail("basic: retransmission object is not exactly the packet payload")
+
+        # Out-of-order: the saved object is the second segment, not a merge.
+        ooo = by_sid.get(sids["ooo"], [])
+        if len(ooo) != 1:
+            fail(f"basic: expected 1 out-of-order alert, got {len(ooo)}")
+        ooo_bytes = objects[ooo[0]["payload_id"]]
+        seg1 = base64.b64decode(payload_meta["ooo_seg1"]["b64"])
+        seg2 = base64.b64decode(payload_meta["ooo_seg2"]["b64"])
+        if ooo_bytes != seg2:
+            fail("basic: out-of-order alert did not store the current packet payload")
+        if ooo_bytes in (seg1, seg1 + seg2):
+            fail("basic: out-of-order payload was concatenated or took the wrong segment")
+        for name, data in objects.items():
+            if data in (seg1, seg1 + seg2):
+                fail(
+                    f"basic: spool object {name} is the first segment or a concatenation; "
+                    "only the current triggering packet payload may be stored"
+                )
+
+        # No-payload hit (pure SYN): explicit no_payload, no empty object.
+        syn = by_sid.get(sids["syn_no_payload"], [])
+        if len(syn) != 1:
+            fail(f"basic: expected 1 no-payload SYN alert, got {len(syn)}")
+        if syn[0]["payload_size"] != 0 or syn[0]["upload_status"] != "no_payload":
+            fail("basic: SYN alert must be payload_size=0 and upload_status=no_payload")
+        if "payload_id" in syn[0] or "minio_key" in syn[0]:
+            fail("basic: SYN alert must not reference a payload object")
+
+    if args.case == "stream":
+        stream_alerts = by_sid.get(sids["tcp_stream"], [])
+        if len(stream_alerts) != 1:
+            fail(f"stream: expected exactly 1 stream alert, got {len(stream_alerts)}")
+        data = objects[stream_alerts[0]["payload_id"]]
+        seg1 = base64.b64decode(payload_meta["stream_seg1"]["b64"])
+        seg2 = base64.b64decode(payload_meta["stream_seg2"]["b64"])
+        if data != seg2:
+            fail(
+                "stream: TCP stream alert must store the current triggering packet's "
+                "application payload (second segment), not the reassembled buffer"
+            )
+        if data == seg1 + seg2 or data == seg1:
+            fail("stream: alert payload was reassembled/concatenated instead of current-packet")
+        for name, stored in objects.items():
+            if stored in (seg1, seg1 + seg2):
+                fail(
+                    f"stream: spool object {name} is the first segment or the reassembled "
+                    "stream; only the current triggering packet payload may be stored"
+                )
+
+    if args.case == "jumbo":
+        jumbo = by_sid.get(sids["jumbo"], [])
+        if len(jumbo) != 1:
+            fail(f"jumbo: expected 1 alert, got {len(jumbo)}")
+        size = jumbo[0]["payload_size"]
+        if size <= 4096:
+            fail(f"jumbo: payload_size {size} does not prove the absence of a 4 KiB cap")
+        if size != len(base64.b64decode(payload_meta["jumbo"]["b64"])):
+            fail("jumbo: payload_size does not match the 6000-byte fixture payload")
+
+    if args.case == "stress":
+        if len(alerts) != 100:
+            fail(f"stress: expected 100 alert lines, got {len(alerts)}")
+        if len({item["payload_id"] for item in alerts}) != 100:
+            fail("stress: expected 100 distinct content objects")
+        if len(objects) != 100:
+            fail(f"stress: expected 100 payload objects, got {len(objects)}")
+
+    strict = []
+    for item in alerts:
+        strict.append(
+            {
+                "event_id": item["event_id"],
+                "sid": item["alert"]["signature_id"],
+                "payload_id": item.get("payload_id"),
+                "payload_size": item["payload_size"],
+                "upload_status": item["upload_status"],
+                "src": f"{item['src_ip']}:{item['src_port']}",
+                "dst": f"{item['dest_ip']}:{item['dest_port']}",
+                "proto": item["proto"],
+            }
+        )
+    print(f"case {args.case}: verified {len(alerts)} alert(s), {len(objects)} object(s)")
+    print(json.dumps(strict, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

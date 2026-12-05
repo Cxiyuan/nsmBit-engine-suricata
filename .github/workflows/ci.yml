@@ -2,6 +2,9 @@ name: Engine CI
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -11,16 +14,25 @@ concurrency:
   group: engine-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHONUNBUFFERED: "1"
+
 jobs:
   engine-ci:
     name: engine-ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          docker version
+          python3 --version
+          make --version | head -n 1
 
       - name: Run engine CI entrypoint
         run: |
@@ -29,3 +41,38 @@ jobs:
             exit 1
           fi
           bash ci.sh
+
+      - name: Dump container diagnostics on failure
+        if: failure()
+        run: |
+          docker ps -a
+          if docker ps -aq | grep -q .; then
+            for id in $(docker ps -aq); do
+              echo "=== container ${id} ==="
+              docker inspect --format '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}}' "$id"
+              if ! docker logs "$id"; then
+                echo "note: container logs unavailable for ${id}"
+              fi
+            done
+          fi
+
+      - name: Make diagnostics readable
+        if: failure()
+        run: |
+          if [ -d tests/out ]; then
+            if ! sudo chmod -R a+rX tests/out; then
+              echo "warning: could not widen permissions on tests/out"
+            fi
+          fi
+
+      - name: Upload CI evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-suricata-ci-evidence
+          path: |
+            tests/out
+            tests/fixtures/generated/manifest.json
+            tests/fixtures/generated/rules.rules
+          if-no-files-found: warn
+          retention-days: 7

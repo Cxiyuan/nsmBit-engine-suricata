@@ -1,0 +1,6 @@
+# Default rule file shipped with the image.
+#
+# It intentionally contains no detection rules.  Deployments mount their own
+# rule set at /etc/suricata/rules/local.rules (or replace rule-files in
+# suricata.yaml).  Rule semantics are out of scope for the alert/payload
+# logging feature; tests inject synthetic rules and pcaps.
