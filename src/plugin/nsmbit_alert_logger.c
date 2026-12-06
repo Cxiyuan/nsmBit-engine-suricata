@@ -552,7 +552,7 @@ static void BuildPayloadRef(NsmbitPayloadRef *ref, const Packet *p)
     /* Contract: only TCP/UDP application payload is stored.  A non-TCP/UDP
      * match (ICMP, ARP, ...) is explicitly no_payload even if the packet has
      * unrelated payload bytes. */
-    if (!PKT_IS_TCP(p) && !PKT_IS_UDP(p)) {
+    if (!PacketIsTCP(p) && !PacketIsUDP(p)) {
         ref->has_payload = false;
         ref->payload_len = 0;
         return;
