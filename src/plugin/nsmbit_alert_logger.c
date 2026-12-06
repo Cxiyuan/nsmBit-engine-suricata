@@ -5,17 +5,30 @@
  * This plugin is the only data-plane alert producer in the image.  For every
  * packet that matched one or more rules it:
  *
- *   1. hashes and durably stores the *current packet's* application payload
- *      (`Packet.payload` / `payload_len`) in the spool directory,
- *   2. writes one EVE-compatible JSON line per alert with the content
+ *   1. selects evidence for the alert:
+ *        - packet-level matches (UDP, or TCP without a stream/state match)
+ *          use the *current packet's* application payload
+ *          (`Packet.payload` / `payload_len`);
+ *        - TCP stream/state matches (including flow-timeout pseudo packets)
+ *          use the reassembled stream bytes Suricata actually inspected,
+ *          read with StreamReassembleLog() from STREAM_BASE_OFFSET(stream);
+ *          packet payload is only a fallback when the stream has no bytes;
+ *   2. hashes and durably stores that evidence in the spool directory,
+ *   3. writes one EVE-compatible JSON line per alert with the content
  *      addressed MinIO index and an upload status of `pending` (or
  *      `no_payload`).
  *
- * The payload object is persisted with
+ * The evidence object is persisted with
  *   temp file -> write loop -> fsync(file) -> rename -> fsync(dir)
  * before the alert line is written.  The alert line is written and fsynced
  * under a process wide mutex.  Any write/fsync/rename failure is fatal:
  * Suricata exits non-zero instead of silently losing an alert.
+ *
+ * Stream evidence is capped by EVIDENCE_STREAM_MAX_BYTES (default 1 MiB,
+ * matching stream.reassembly.depth).  Reaching the cap sets
+ * payload_truncated=true and stops the reassembly callback.  Gaps between
+ * reassembled blocks are represented with the same explicit
+ * "[N bytes missing]" marker the official EVE alert stream logger uses.
  *
  * Standard EVE, fast, Lua and file-store outputs are disabled in
  * suricata.yaml; this plugin must remain the single alert path.
@@ -32,6 +45,7 @@
 #include "output-packet.h"
 #include "output-json.h"
 #include "output-json-alert.h"
+#include "stream-tcp.h"
 #include "util-debug.h"
 
 #include <errno.h>
@@ -49,23 +63,46 @@
 #include "sha256.h"
 
 #define NSMBIT_SCHEMA_VERSION "1"
+#define NSMBIT_DEFAULT_STREAM_MAX_BYTES (1024ULL * 1024ULL)
+#define NSMBIT_DEFAULT_STREAM_MAX_BYTES_STR "1048576"
 #define NSMBIT_MAX_PATH 4096
 #define NSMBIT_MAX_BUCKET 256
 #define NSMBIT_MAX_PREFIX 512
 
 typedef struct NsmbitPayloadRef_ {
     bool has_payload;
-    uint16_t payload_len;
+    uint64_t payload_size;
+    /* "packet", "stream" or "none" */
+    const char *source;
+    /* Only set for source == "stream". */
+    const char *stream_direction;
+    uint64_t stream_offset;
+    bool truncated;
     char sha256[65];
     char key[NSMBIT_MAX_PREFIX + 80];
     char uri[NSMBIT_MAX_BUCKET + NSMBIT_MAX_PREFIX + 96];
 } NsmbitPayloadRef;
+
+/* State for streaming reassembled evidence into a temporary content-addressed
+ * object.  Only used on the thread that processes the alert packet. */
+typedef struct NsmbitEvidenceWriter_ {
+    int fd;
+    bool tmp_open;
+    char tmp_path[NSMBIT_MAX_PATH];
+    NsmbitSha256Ctx sha;
+    uint64_t size;
+    uint64_t limit;
+    uint64_t next_offset;
+    bool has_data;
+    bool truncated;
+} NsmbitEvidenceWriter;
 
 static pthread_mutex_t g_alert_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_initialized = false;
 static int g_alerts_fd = -1;
 static uint64_t g_event_seq = 0;
 static uint64_t g_tmp_seq = 0;
+static uint64_t g_stream_max_bytes = NSMBIT_DEFAULT_STREAM_MAX_BYTES;
 
 static char g_spool_dir[NSMBIT_MAX_PATH];
 static char g_payload_dir[NSMBIT_MAX_PATH];
@@ -81,6 +118,36 @@ static const char *EnvDefault(const char *name, const char *fallback)
         return fallback;
     }
     return value;
+}
+
+/**
+ * Parse EVIDENCE_STREAM_MAX_BYTES.  Only a positive decimal byte count is
+ * accepted; an empty, signed, non-numeric or overflowing value is fatal so a
+ * typo cannot silently disable the evidence cap.
+ */
+static uint64_t ParseStreamMaxBytes(const char *raw)
+{
+    unsigned long long value;
+    char *end = NULL;
+
+    if (raw == NULL || raw[0] == '\0') {
+        FatalError("nsmbit-alert: EVIDENCE_STREAM_MAX_BYTES must be a positive integer");
+    }
+    for (const char *p = raw; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            FatalError("nsmbit-alert: EVIDENCE_STREAM_MAX_BYTES must be a positive integer, got "
+                       "\"%s\"",
+                    raw);
+        }
+    }
+    errno = 0;
+    value = strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || value == 0) {
+        FatalError("nsmbit-alert: EVIDENCE_STREAM_MAX_BYTES must be a positive integer, got "
+                   "\"%s\"",
+                raw);
+    }
+    return (uint64_t)value;
 }
 
 static void RequireAbsolutePath(const char *path, const char *what)
@@ -330,7 +397,34 @@ static void SpoolSelfCheck(void)
     FsyncDirOrDie(g_spool_dir, "spool");
 }
 
-static void PersistPayload(const char *sha256_hex, const uint8_t *payload, uint16_t payload_len)
+/**
+ * Create a unique temporary payload object inside the payload directory.
+ * The caller owns the returned fd and must rename or unlink tmp_path.
+ */
+static int OpenTempPayloadFile(char *tmp_path, size_t tmp_len)
+{
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint64_t seq = __atomic_add_fetch(&g_tmp_seq, 1, __ATOMIC_RELAXED);
+        int fd;
+
+        if (snprintf(tmp_path, tmp_len, "%s/.tmp-%ld-%" PRIu64, g_payload_dir,
+                    (long)getpid(), seq) >= (int)tmp_len) {
+            FatalError("nsmbit-alert: temporary payload path too long");
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        if (fd >= 0) {
+            return fd;
+        }
+        if (errno != EEXIST) {
+            FatalError("nsmbit-alert: cannot create temporary payload \"%s\": %s", tmp_path,
+                    strerror(errno));
+        }
+    }
+    FatalError("nsmbit-alert: cannot allocate temporary payload file in \"%s\"", g_payload_dir);
+    return -1;
+}
+
+static void PersistPayload(const char *sha256_hex, const uint8_t *payload, size_t payload_len)
 {
     char final_path[NSMBIT_MAX_PATH];
     char tmp_path[NSMBIT_MAX_PATH];
@@ -340,24 +434,7 @@ static void PersistPayload(const char *sha256_hex, const uint8_t *payload, uint1
         FatalError("nsmbit-alert: payload path too long");
     }
 
-    for (int attempt = 0; attempt < 16; attempt++) {
-        uint64_t seq = __atomic_add_fetch(&g_tmp_seq, 1, __ATOMIC_RELAXED);
-        if (snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp-%ld-%" PRIu64, g_payload_dir,
-                    (long)getpid(), seq) >= (int)sizeof(tmp_path)) {
-            FatalError("nsmbit-alert: temporary payload path too long");
-        }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
-        if (fd >= 0) {
-            break;
-        }
-        if (errno != EEXIST) {
-            FatalError("nsmbit-alert: cannot create temporary payload \"%s\": %s", tmp_path,
-                    strerror(errno));
-        }
-    }
-    if (fd < 0) {
-        FatalError("nsmbit-alert: cannot allocate temporary payload file in \"%s\"", g_payload_dir);
-    }
+    fd = OpenTempPayloadFile(tmp_path, sizeof(tmp_path));
 
     if (WriteAll(fd, payload, payload_len) != 0) {
         int saved = errno;
@@ -537,39 +614,12 @@ static void CleanAlertLogTail(void)
 }
 
 /**
- * Build the content-addressed payload reference for one packet.
- *
- * Contract: only the *current packet's* TCP/UDP application payload is
- * persisted.  A non-TCP/UDP match (ICMP, ARP, ...) is explicitly no_payload
- * even if the packet carries unrelated bytes, and a zero-length application
- * payload is no_payload as well.  The payload object is written (durably,
- * before any alert line) exactly once per packet, so several alerts from the
- * same packet share one content-addressed object.
+ * Fill the content-addressed object fields shared by packet and stream
+ * evidence.  The caller owns has_payload/payload_size/source.
  */
-static void BuildPayloadRef(NsmbitPayloadRef *ref, const Packet *p)
+static void SetObjectRef(NsmbitPayloadRef *ref, const char *sha256_hex)
 {
-    memset(ref, 0, sizeof(*ref));
-    /* Contract: only TCP/UDP application payload is stored.  A non-TCP/UDP
-     * match (ICMP, ARP, ...) is explicitly no_payload even if the packet has
-     * unrelated payload bytes. */
-    if (!PacketIsTCP(p) && !PacketIsUDP(p)) {
-        ref->has_payload = false;
-        ref->payload_len = 0;
-        return;
-    }
-    if (p->payload_len == 0) {
-        ref->has_payload = false;
-        ref->payload_len = 0;
-        return;
-    }
-    if (p->payload == NULL) {
-        FatalError("nsmbit-alert: packet advertises payload_len=%u but payload pointer is NULL",
-                (unsigned)p->payload_len);
-    }
-
-    ref->has_payload = true;
-    ref->payload_len = p->payload_len;
-    NsmbitSha256Hex(p->payload, p->payload_len, ref->sha256);
+    memcpy(ref->sha256, sha256_hex, sizeof(ref->sha256));
 
     if (g_prefix[0] == '\0') {
         if (snprintf(ref->key, sizeof(ref->key), "%s", ref->sha256) >= (int)sizeof(ref->key)) {
@@ -585,10 +635,314 @@ static void BuildPayloadRef(NsmbitPayloadRef *ref, const Packet *p)
             (int)sizeof(ref->uri)) {
         FatalError("nsmbit-alert: object URI too long");
     }
+}
 
-    PersistPayload(ref->sha256, p->payload, p->payload_len);
-    SCLogDebug("nsmbit-alert: payload persisted: sha256=%s size=%u", ref->sha256,
-            (unsigned)ref->payload_len);
+/**
+ * Build the content-addressed packet-payload reference for one packet.
+ *
+ * Contract: only the *current packet's* TCP/UDP application payload is
+ * persisted.  A non-TCP/UDP match (ICMP, ARP, ...) is explicitly no_payload
+ * even if the packet carries unrelated bytes, and a zero-length application
+ * payload is no_payload as well.  The payload object is written (durably,
+ * before any alert line) at most once per packet, so several alerts from the
+ * same packet share one content-addressed object.
+ */
+static void BuildPacketRef(NsmbitPayloadRef *ref, const Packet *p)
+{
+    char sha256_hex[65];
+
+    memset(ref, 0, sizeof(*ref));
+    ref->source = "none";
+    /* Contract: only TCP/UDP application payload is stored.  A non-TCP/UDP
+     * match (ICMP, ARP, ...) is explicitly no_payload even if the packet has
+     * unrelated payload bytes. */
+    if (!PacketIsTCP(p) && !PacketIsUDP(p)) {
+        return;
+    }
+    if (p->payload_len == 0) {
+        return;
+    }
+    if (p->payload == NULL) {
+        FatalError("nsmbit-alert: packet advertises payload_len=%u but payload pointer is NULL",
+                (unsigned)p->payload_len);
+    }
+
+    ref->payload_size = p->payload_len;
+    NsmbitSha256Hex(p->payload, p->payload_len, sha256_hex);
+    SetObjectRef(ref, sha256_hex);
+
+    PersistPayload(sha256_hex, p->payload, p->payload_len);
+    ref->has_payload = true;
+    ref->source = "packet";
+    ref->truncated = false;
+    SCLogDebug("nsmbit-alert: packet payload persisted: sha256=%s size=%" PRIu64, sha256_hex,
+            ref->payload_size);
+}
+
+static void DigestToHex(const uint8_t digest[32], char out[65])
+{
+    static const char hex[] = "0123456789abcdef";
+
+    for (size_t i = 0; i < 32; i++) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 0x0fU];
+    }
+    out[64] = '\0';
+}
+
+static void EvidenceWriterInit(NsmbitEvidenceWriter *w, uint64_t base_offset)
+{
+    memset(w, 0, sizeof(*w));
+    w->fd = -1;
+    w->limit = g_stream_max_bytes;
+    w->next_offset = base_offset;
+    NsmbitSha256Init(&w->sha);
+}
+
+static void EvidenceDiscardTmp(NsmbitEvidenceWriter *w)
+{
+    if (!w->tmp_open) {
+        return;
+    }
+    if (close(w->fd) != 0) {
+        int saved = errno;
+        w->fd = -1;
+        w->tmp_open = false;
+        FatalError("nsmbit-alert: close of stream evidence \"%s\" failed: %s", w->tmp_path,
+                strerror(saved));
+    }
+    w->fd = -1;
+    w->tmp_open = false;
+    if (unlink(w->tmp_path) != 0) {
+        FatalError("nsmbit-alert: cannot remove empty stream evidence \"%s\": %s", w->tmp_path,
+                strerror(errno));
+    }
+}
+
+static void EvidenceEnsureTmp(NsmbitEvidenceWriter *w)
+{
+    if (w->tmp_open) {
+        return;
+    }
+    w->fd = OpenTempPayloadFile(w->tmp_path, sizeof(w->tmp_path));
+    w->tmp_open = true;
+}
+
+/**
+ * Append bytes to the stream evidence object, respecting the configured cap.
+ *
+ * Returns 1 when the cap was reached (callback must stop), 0 otherwise.
+ * A short write at the cap sets truncated so the alert states that the
+ * evidence is incomplete; the stored object is never larger than the cap.
+ * stream_data distinguishes real reassembled bytes from a gap marker so an
+ * alert cannot claim stream evidence when only marker text fits.
+ */
+static int EvidenceWrite(NsmbitEvidenceWriter *w, const uint8_t *data, size_t len, bool stream_data)
+{
+    size_t take;
+
+    if (len == 0) {
+        return 0;
+    }
+    if (w->size >= w->limit) {
+        w->truncated = true;
+        return 1;
+    }
+
+    take = len;
+    if ((uint64_t)take > w->limit - w->size) {
+        take = (size_t)(w->limit - w->size);
+    }
+    EvidenceEnsureTmp(w);
+    if (WriteAll(w->fd, data, take) != 0) {
+        int saved = errno;
+        if (w->tmp_open) {
+            close(w->fd);
+            unlink(w->tmp_path);
+            w->fd = -1;
+            w->tmp_open = false;
+        }
+        FatalError("nsmbit-alert: cannot write stream evidence: %s", strerror(saved));
+    }
+
+    NsmbitSha256Update(&w->sha, data, take);
+    w->size += take;
+    if (stream_data && take > 0) {
+        w->has_data = true;
+    }
+    if (take < len) {
+        w->truncated = true;
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Callback for StreamReassembleLog().
+ *
+ * input_offset is the absolute stream offset of this block.  Gaps are marked
+ * with the same "[N bytes missing]" text used by the official EVE alert stream
+ * logger (src/output-json-alert.c, AlertJsonStreamDataCallback).  Overlapping
+ * blocks are de-duplicated so a retransmission cannot duplicate evidence.
+ */
+static int NsmbitStreamEvidenceCallback(
+        void *cb_data, const uint8_t *input, const uint32_t input_len, const uint64_t input_offset)
+{
+    NsmbitEvidenceWriter *w = cb_data;
+    size_t skip = 0;
+
+    if (w->size >= w->limit) {
+        w->truncated = true;
+        return 1;
+    }
+    if (input_len == 0) {
+        return 0;
+    }
+
+    if (input_offset > w->next_offset) {
+        char marker[64];
+        int written = snprintf(marker, sizeof(marker), "[%" PRIu64 " bytes missing]",
+                input_offset - w->next_offset);
+        if (written < 0 || (size_t)written >= sizeof(marker)) {
+            FatalError("nsmbit-alert: stream gap marker too long");
+        }
+        if (EvidenceWrite(w, (const uint8_t *)marker, (size_t)written, false) != 0) {
+            return 1;
+        }
+    } else if (input_offset < w->next_offset) {
+        uint64_t covered = w->next_offset - input_offset;
+        if (covered >= input_len) {
+            return 0; /* fully overlapping retransmission */
+        }
+        skip = (size_t)covered;
+    }
+
+    if (EvidenceWrite(w, input + skip, (size_t)input_len - skip, true) != 0) {
+        return 1;
+    }
+    w->next_offset = input_offset + input_len;
+    return 0;
+}
+
+/**
+ * Finish stream evidence: fsync + rename into the content-addressed payload
+ * directory.  Empty evidence remains no_payload so the caller can fall back to
+ * the current packet (and then to none).  truncated is only set when the byte
+ * cap was reached.
+ */
+static void FinalizeStreamRef(NsmbitEvidenceWriter *w, NsmbitPayloadRef *ref,
+        const char *stream_direction, uint64_t base_offset)
+{
+    char final_path[NSMBIT_MAX_PATH];
+    char sha256_hex[65];
+    uint8_t digest[32];
+
+    ref->source = "none";
+    ref->has_payload = false;
+    ref->payload_size = 0;
+    ref->truncated = false;
+    ref->stream_direction = NULL;
+    ref->stream_offset = 0;
+
+    if (!w->tmp_open || w->size == 0 || !w->has_data) {
+        EvidenceDiscardTmp(w);
+        return;
+    }
+
+    if (fsync(w->fd) != 0) {
+        int saved = errno;
+        close(w->fd);
+        unlink(w->tmp_path);
+        w->fd = -1;
+        w->tmp_open = false;
+        FatalError("nsmbit-alert: fsync of stream evidence failed: %s", strerror(saved));
+    }
+    if (close(w->fd) != 0) {
+        int saved = errno;
+        unlink(w->tmp_path);
+        w->fd = -1;
+        w->tmp_open = false;
+        FatalError("nsmbit-alert: close of stream evidence failed: %s", strerror(saved));
+    }
+    w->fd = -1;
+    w->tmp_open = false;
+
+    NsmbitSha256Final(&w->sha, digest);
+    DigestToHex(digest, sha256_hex);
+
+    if (MakePath(final_path, sizeof(final_path), g_payload_dir, sha256_hex) != 0) {
+        unlink(w->tmp_path);
+        FatalError("nsmbit-alert: stream evidence path too long");
+    }
+    if (rename(w->tmp_path, final_path) != 0) {
+        int saved = errno;
+        unlink(w->tmp_path);
+        FatalError("nsmbit-alert: rename stream evidence to %s failed: %s", sha256_hex,
+                strerror(saved));
+    }
+    FsyncDirOrDie(g_payload_dir, "payload");
+
+    ref->has_payload = true;
+    ref->payload_size = w->size;
+    ref->source = "stream";
+    ref->stream_direction = stream_direction;
+    ref->stream_offset = base_offset;
+    ref->truncated = w->truncated;
+    SetObjectRef(ref, sha256_hex);
+
+    SCLogDebug("nsmbit-alert: stream evidence persisted: sha256=%s size=%" PRIu64
+               " truncated=%s direction=%s",
+            sha256_hex, ref->payload_size, ref->truncated ? "true" : "false", stream_direction);
+}
+
+/**
+ * Read the TCP stream Suricata inspected for this alert and persist it as
+ * stream evidence.  Only the direction named by the packet's flowflags is
+ * read, so the evidence matches the stream whose detection produced the
+ * alert.  Non-TCP flows and packets without a resolved direction never call
+ * the reassembly API; they fall back to packet/no_payload.
+ */
+static void BuildStreamRef(NsmbitPayloadRef *ref, const Packet *p)
+{
+    bool toserver;
+    bool toclient;
+    const TcpSession *ssn;
+    const TcpStream *stream;
+    const char *direction;
+    uint64_t base_offset;
+    uint64_t progress = 0;
+    bool eof;
+    NsmbitEvidenceWriter writer;
+
+    memset(ref, 0, sizeof(*ref));
+    ref->source = "none";
+
+    if (p->proto != IPPROTO_TCP || p->flow == NULL || p->flow->proto != IPPROTO_TCP ||
+            p->flow->protoctx == NULL) {
+        return;
+    }
+    toserver = (p->flowflags & FLOW_PKT_TOSERVER) != 0;
+    toclient = (p->flowflags & FLOW_PKT_TOCLIENT) != 0;
+    if (toserver == toclient) {
+        /* Neither direction (or both) means there is no single stream whose
+         * bytes were inspected.  Do not guess; fall back to packet evidence. */
+        return;
+    }
+
+    ssn = p->flow->protoctx;
+    stream = toserver ? &ssn->client : &ssn->server;
+    direction = toserver ? "to_server" : "to_client";
+    base_offset = STREAM_BASE_OFFSET(stream);
+    /* Detection uses eof=true only for the flow-timeout pseudo packet
+     * (StreamReassembleRaw in stream-tcp-reassemble.c), which makes the
+     * acked-boundary check irrelevant and lets the evidence include the data
+     * that was actually inspected at timeout. */
+    eof = (p->flags & PKT_PSEUDO_STREAM_END) != 0;
+
+    EvidenceWriterInit(&writer, base_offset);
+    (void)StreamReassembleLog(
+            ssn, stream, NsmbitStreamEvidenceCallback, &writer, base_offset, &progress, eof);
+    FinalizeStreamRef(&writer, ref, direction, base_offset);
 }
 
 static void JbSetStringOrDie(SCJsonBuilder *js, const char *key, const char *value)
@@ -601,6 +955,13 @@ static void JbSetStringOrDie(SCJsonBuilder *js, const char *key, const char *val
 static void JbSetUintOrDie(SCJsonBuilder *js, const char *key, uint64_t value)
 {
     if (!SCJbSetUint(js, key, value)) {
+        FatalError("nsmbit-alert: failed to add JSON field \"%s\"", key);
+    }
+}
+
+static void JbSetBoolOrDie(SCJsonBuilder *js, const char *key, bool value)
+{
+    if (!SCJbSetBool(js, key, value)) {
         FatalError("nsmbit-alert: failed to add JSON field \"%s\"", key);
     }
 }
@@ -668,7 +1029,8 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
         JbSetStringOrDie(js, "direction", "unknown");
     }
 
-    JbSetUintOrDie(js, "payload_size", (uint64_t)ref->payload_len);
+    JbSetStringOrDie(js, "payload_source", ref->source != NULL ? ref->source : "none");
+    JbSetUintOrDie(js, "payload_size", ref->payload_size);
     if (ref->has_payload) {
         JbSetStringOrDie(js, "payload_id", ref->sha256);
         JbSetStringOrDie(js, "payload_sha256", ref->sha256);
@@ -678,6 +1040,12 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
         JbSetStringOrDie(js, "upload_status", "pending");
     } else {
         JbSetStringOrDie(js, "upload_status", "no_payload");
+    }
+    if (ref->source != NULL && strcmp(ref->source, "stream") == 0) {
+        JbSetStringOrDie(js, "stream_direction",
+                ref->stream_direction != NULL ? ref->stream_direction : "unknown");
+        JbSetBoolOrDie(js, "payload_truncated", ref->truncated);
+        JbSetUintOrDie(js, "stream_offset", ref->stream_offset);
     }
 
     /* Reuse Suricata's own alert object builder so gid/signature_id/rev/
@@ -719,9 +1087,19 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
     }
 }
 
+static bool AlertUsesStreamEvidence(const PacketAlert *pa)
+{
+    /* STATE_MATCH covers app-layer/frame matches; STREAM_MATCH covers raw
+     * stream payload matches.  Everything else is a packet-level match. */
+    return (pa->flags & (PACKET_ALERT_FLAG_STREAM_MATCH | PACKET_ALERT_FLAG_STATE_MATCH)) != 0;
+}
+
 static int NsmbitPacketLogger(ThreadVars *tv, void *thread_data, const Packet *p)
 {
-    NsmbitPayloadRef ref;
+    NsmbitPayloadRef packet_ref;
+    NsmbitPayloadRef stream_ref;
+    bool packet_built = false;
+    bool stream_built = false;
     uint64_t flow_id;
 
     (void)tv;
@@ -731,16 +1109,47 @@ static int NsmbitPacketLogger(ThreadVars *tv, void *thread_data, const Packet *p
         return 0;
     }
 
-    BuildPayloadRef(&ref, p);
     flow_id = (p->flow != NULL) ? FlowGetId(p->flow) : 0;
 
     for (uint16_t i = 0; i < p->alerts.cnt; i++) {
         const PacketAlert *pa = &p->alerts.alerts[i];
+        const NsmbitPayloadRef *ref = NULL;
+
         if (pa->s == NULL) {
             SCLogWarning("nsmbit-alert: packet has alert entry without signature; skipping");
             continue;
         }
-        EmitAlert(p, pa, &ref, flow_id);
+
+        /* Stream/state matches are matched on the reassembled stream, so the
+         * stream is the primary evidence.  Packet-level matches, and stream
+         * matches whose stream is empty, use the current packet.  Each source
+         * is built at most once per packet; every alert still gets its own
+         * event_id and only references the object that matches its own flags. */
+        if (AlertUsesStreamEvidence(pa)) {
+            if (!stream_built) {
+                BuildStreamRef(&stream_ref, p);
+                stream_built = true;
+            }
+            if (stream_ref.has_payload) {
+                ref = &stream_ref;
+            }
+        }
+        if (ref == NULL) {
+            if (!packet_built) {
+                BuildPacketRef(&packet_ref, p);
+                packet_built = true;
+            }
+            if (packet_ref.has_payload) {
+                ref = &packet_ref;
+            }
+        }
+        if (ref == NULL) {
+            /* Both sources empty: packet_ref is already the explicit "none"
+             * reference (source="none", payload_size=0, no object). */
+            ref = &packet_ref;
+        }
+
+        EmitAlert(p, pa, ref, flow_id);
     }
     return 0;
 }
@@ -772,6 +1181,7 @@ static void NsmbitPluginInit(void)
     const char *spool;
     const char *bucket;
     const char *prefix;
+    const char *stream_max;
 
     if (g_initialized) {
         return;
@@ -782,10 +1192,12 @@ static void NsmbitPluginInit(void)
     spool = EnvDefault("SPOOL_DIR", "/var/lib/suricata/spool");
     bucket = EnvDefault("S3_BUCKET", "nsmbit-alerts");
     prefix = EnvDefault("S3_PREFIX", "suricata");
+    stream_max = EnvDefault("EVIDENCE_STREAM_MAX_BYTES", NSMBIT_DEFAULT_STREAM_MAX_BYTES_STR);
 
     RequireAbsolutePath(spool, "SPOOL_DIR");
     ValidateBucket(bucket);
     NormalizePrefix(prefix, g_prefix, sizeof(g_prefix));
+    g_stream_max_bytes = ParseStreamMaxBytes(stream_max);
 
     if (strlen(spool) >= sizeof(g_spool_dir)) {
         FatalError("nsmbit-alert: SPOOL_DIR is too long");
@@ -833,8 +1245,9 @@ static void NsmbitPluginInit(void)
         FatalError("nsmbit-alert: failed to register packet logger");
     }
 
-    SCLogNotice("nsmbit-alert: initialized (spool=%s bucket=%s prefix=%s schema=%s)",
-            g_spool_dir, g_bucket, g_prefix, NSMBIT_SCHEMA_VERSION);
+    SCLogNotice("nsmbit-alert: initialized (spool=%s bucket=%s prefix=%s schema=%s "
+                "stream_evidence_max=%" PRIu64 ")",
+            g_spool_dir, g_bucket, g_prefix, NSMBIT_SCHEMA_VERSION, g_stream_max_bytes);
     SCLogNotice("nsmbit-alert: registered as the only alert output");
     g_initialized = true;
 }
