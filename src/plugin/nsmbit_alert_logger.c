@@ -12,11 +12,25 @@
  *        - TCP stream/state matches (including flow-timeout pseudo packets)
  *          use the reassembled stream bytes Suricata actually inspected,
  *          read with StreamReassembleLog() from STREAM_BASE_OFFSET(stream);
- *          packet payload is only a fallback when the stream has no bytes;
+ *          packet payload is only a fallback when the stream has no bytes.
+ *          The inspected direction comes from the rule direction first
+ *          (SIG_FLAG_TOSERVER -> client stream, SIG_FLAG_TOCLIENT -> server
+ *          stream).  Only a rule without a single direction falls back to the
+ *          alert packet's flowflags.  If neither source yields a single
+ *          direction, no stream is read and the alert falls back to
+ *          packet/no_payload instead of fabricating a stream.  Undirected
+ *          rules cannot disambiguate an ACK-driven STATE_MATCH from
+ *          PacketAlert alone, so directional rules are preferred;
  *   2. hashes and durably stores that evidence in the spool directory,
  *   3. writes one EVE-compatible JSON line per alert with the content
  *      addressed MinIO index and an upload status of `pending` (or
  *      `no_payload`).
+ *
+ * Every alert records how it matched (`match_type`: packet/stream/state),
+ * whether a stream/state match had to fall back to packet/no_payload
+ * (`fallback`), whether it was raised on a flow-timeout pseudo packet
+ * (`pseudo`), and for stream evidence the explicit truncation/gap metadata
+ * (`truncated_reason`, `stream_gap_bytes`, optional `gap_reason`).
  *
  * The evidence object is persisted with
  *   temp file -> write loop -> fsync(file) -> rename -> fsync(dir)
@@ -44,6 +58,7 @@
 
 #include "app-layer-protos.h"
 #include "decode.h"
+#include "detect.h"
 #include "flow.h"
 #include "rust.h"
 #include "output.h"
@@ -88,6 +103,7 @@ typedef struct NsmbitPayloadRef_ {
     /* Only set for source == "stream". */
     const char *stream_direction;
     uint64_t stream_offset;
+    uint64_t stream_gap_bytes;
     bool truncated;
     char sha256[65];
     char key[NSMBIT_MAX_PREFIX + 80];
@@ -104,9 +120,28 @@ typedef struct NsmbitEvidenceWriter_ {
     uint64_t size;
     uint64_t limit;
     uint64_t next_offset;
+    uint64_t gap_bytes;
     bool has_data;
     bool truncated;
 } NsmbitEvidenceWriter;
+
+/* Direction of the stream whose reassembled bytes were inspected.  This is
+ * deliberately separate from the alert packet's direction: a STATE_MATCH can
+ * be raised on a server ACK (to_client packet) that advances the client
+ * stream. */
+typedef enum NsmbitStreamDirection_ {
+    NSMBIT_STREAM_DIR_UNKNOWN = 0,
+    NSMBIT_STREAM_DIR_TO_SERVER,
+    NSMBIT_STREAM_DIR_TO_CLIENT,
+} NsmbitStreamDirection;
+
+/* How the alert matched.  Derived from PacketAlert.flags and reported as
+ * match_type in the alert JSON. */
+typedef enum NsmbitMatchType_ {
+    NSMBIT_MATCH_PACKET = 0,
+    NSMBIT_MATCH_STREAM,
+    NSMBIT_MATCH_STATE,
+} NsmbitMatchType;
 
 static pthread_mutex_t g_alert_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_initialized = false;
@@ -932,9 +967,12 @@ static int NsmbitStreamEvidenceCallback(
     }
 
     if (input_offset > w->next_offset) {
+        const uint64_t gap = input_offset - w->next_offset;
         char marker[64];
-        int written = snprintf(marker, sizeof(marker), "[%" PRIu64 " bytes missing]",
-                input_offset - w->next_offset);
+        int written;
+
+        w->gap_bytes += gap;
+        written = snprintf(marker, sizeof(marker), "[%" PRIu64 " bytes missing]", gap);
         if (written < 0 || (size_t)written >= sizeof(marker)) {
             FatalError("nsmbit-alert: stream gap marker too long");
         }
@@ -975,6 +1013,7 @@ static void FinalizeStreamRef(NsmbitEvidenceWriter *w, NsmbitPayloadRef *ref,
     ref->truncated = false;
     ref->stream_direction = NULL;
     ref->stream_offset = 0;
+    ref->stream_gap_bytes = 0;
 
     if (!w->tmp_open || w->size == 0 || !w->has_data) {
         EvidenceDiscardTmp(w);
@@ -1019,6 +1058,7 @@ static void FinalizeStreamRef(NsmbitEvidenceWriter *w, NsmbitPayloadRef *ref,
     ref->source = "stream";
     ref->stream_direction = stream_direction;
     ref->stream_offset = base_offset;
+    ref->stream_gap_bytes = w->gap_bytes;
     ref->truncated = w->truncated;
     SetObjectRef(ref, sha256_hex);
 
@@ -1028,19 +1068,80 @@ static void FinalizeStreamRef(NsmbitEvidenceWriter *w, NsmbitPayloadRef *ref,
 }
 
 /**
- * Read the TCP stream Suricata inspected for this alert and persist it as
- * stream evidence.  Only the direction named by the packet's flowflags is
- * read, so the evidence matches the stream whose detection produced the
- * alert.  Non-TCP flows and packets without a resolved direction never call
- * the reassembly API; they fall back to packet/no_payload.
+ * Resolve the stream direction the rule inspected.  Suricata sets
+ * SIG_FLAG_TOSERVER for rules restricted to the client->server direction
+ * (flow:to_server and request-side app hooks) and SIG_FLAG_TOCLIENT for the
+ * server->client direction.  A rule with both flags (bidirectional "<>" or
+ * no directional keyword) or neither flag does not name a single stream.
  */
-static void BuildStreamRef(NsmbitPayloadRef *ref, const Packet *p)
+static bool RuleStreamDirection(const PacketAlert *pa, NsmbitStreamDirection *direction)
 {
-    bool toserver;
-    bool toclient;
+    bool to_server;
+    bool to_client;
+
+    if (pa == NULL || pa->s == NULL) {
+        return false;
+    }
+    to_server = (pa->s->flags & SIG_FLAG_TOSERVER) != 0;
+    to_client = (pa->s->flags & SIG_FLAG_TOCLIENT) != 0;
+    if (to_server == to_client) {
+        return false;
+    }
+    *direction = to_server ? NSMBIT_STREAM_DIR_TO_SERVER : NSMBIT_STREAM_DIR_TO_CLIENT;
+    return true;
+}
+
+/**
+ * Resolve the alert packet's direction.  This is only a fallback when the rule
+ * does not itself name one direction; an ACK packet can advance the opposing
+ * stream, so packet direction alone is not enough for STATE_MATCH alerts.
+ */
+static bool PacketStreamDirection(const Packet *p, NsmbitStreamDirection *direction)
+{
+    bool to_server = (p->flowflags & FLOW_PKT_TOSERVER) != 0;
+    bool to_client = (p->flowflags & FLOW_PKT_TOCLIENT) != 0;
+
+    if (to_server == to_client) {
+        return false;
+    }
+    *direction = to_server ? NSMBIT_STREAM_DIR_TO_SERVER : NSMBIT_STREAM_DIR_TO_CLIENT;
+    return true;
+}
+
+/**
+ * Direction of the stream whose bytes produced this alert.  Rule direction is
+ * authoritative; packet flowflags are used only for rules that are
+ * bidirectional/undirected.  If neither yields one direction, the caller must
+ * not read a stream at all.
+ *
+ * PacketAlert in Suricata 8.0.8 carries no "inspected stream direction" field,
+ * so an undirected rule that raises STATE_MATCH on an ACK packet cannot be
+ * disambiguated from PacketAlert alone.  Such rules should declare
+ * flow:to_server/flow:to_client to get authoritative evidence direction.
+ */
+static bool InspectedStreamDirection(
+        const Packet *p, const PacketAlert *pa, NsmbitStreamDirection *direction)
+{
+    if (RuleStreamDirection(pa, direction)) {
+        return true;
+    }
+    return PacketStreamDirection(p, direction);
+}
+
+/**
+ * Read the TCP stream Suricata inspected for this alert and persist it as
+ * stream evidence.  The caller resolves direction from the rule (falling back
+ * to the packet only for undirected rules), so a STATE_MATCH raised on a
+ * server ACK reads the client stream it actually inspected instead of the
+ * server stream named by the alert packet.  Non-TCP flows and unknown
+ * directions never call the reassembly API; they fall back to packet/none.
+ */
+static void BuildStreamRef(
+        NsmbitPayloadRef *ref, const Packet *p, NsmbitStreamDirection direction)
+{
     const TcpSession *ssn;
     const TcpStream *stream;
-    const char *direction;
+    const char *direction_name;
     uint64_t base_offset;
     uint64_t progress = 0;
     bool eof;
@@ -1049,24 +1150,18 @@ static void BuildStreamRef(NsmbitPayloadRef *ref, const Packet *p)
     memset(ref, 0, sizeof(*ref));
     ref->source = "none";
 
+    if (direction != NSMBIT_STREAM_DIR_TO_SERVER &&
+            direction != NSMBIT_STREAM_DIR_TO_CLIENT) {
+        return;
+    }
     if (p->proto != IPPROTO_TCP || p->flow == NULL || p->flow->proto != IPPROTO_TCP ||
             p->flow->protoctx == NULL) {
         return;
     }
-    toserver = (p->flowflags & FLOW_PKT_TOSERVER) != 0;
-    toclient = (p->flowflags & FLOW_PKT_TOCLIENT) != 0;
-    if (toserver == toclient) {
-        /* Neither direction (or both) means there is no single stream whose
-         * bytes were inspected.  Do not guess and do not emit a fabricated
-         * to_client/to_server stream_direction; fall back to packet evidence
-         * (and then to none).  The EVE direction field is independently
-         * reported as "unknown" when the flow flags are indeterminate. */
-        return;
-    }
 
     ssn = p->flow->protoctx;
-    stream = toserver ? &ssn->client : &ssn->server;
-    direction = toserver ? "to_server" : "to_client";
+    stream = direction == NSMBIT_STREAM_DIR_TO_SERVER ? &ssn->client : &ssn->server;
+    direction_name = direction == NSMBIT_STREAM_DIR_TO_SERVER ? "to_server" : "to_client";
     base_offset = STREAM_BASE_OFFSET(stream);
     /* Detection uses eof=true only for the flow-timeout pseudo packet
      * (StreamReassembleRaw in stream-tcp-reassemble.c), which makes the
@@ -1077,7 +1172,7 @@ static void BuildStreamRef(NsmbitPayloadRef *ref, const Packet *p)
     EvidenceWriterInit(&writer, base_offset);
     (void)StreamReassembleLog(
             ssn, stream, NsmbitStreamEvidenceCallback, &writer, base_offset, &progress, eof);
-    FinalizeStreamRef(&writer, ref, direction, base_offset);
+    FinalizeStreamRef(&writer, ref, direction_name, base_offset);
 }
 
 static void JbSetStringOrDie(SCJsonBuilder *js, const char *key, const char *value)
@@ -1120,7 +1215,7 @@ static uint64_t NextEventId(char *out, size_t out_len, uint64_t flow_id, const P
 }
 
 static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloadRef *ref,
-        uint64_t flow_id)
+        uint64_t flow_id, const char *match_type, bool fallback)
 {
     char event_id[256];
     SCJsonBuilder *js;
@@ -1170,6 +1265,10 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
         JbSetStringOrDie(js, "direction", "unknown");
     }
 
+    JbSetStringOrDie(js, "match_type", match_type != NULL ? match_type : "packet");
+    JbSetBoolOrDie(js, "fallback", fallback);
+    JbSetBoolOrDie(js, "pseudo", (p->flags & PKT_PSEUDO_STREAM_END) != 0);
+
     JbSetStringOrDie(js, "payload_source", ref->source != NULL ? ref->source : "none");
     JbSetUintOrDie(js, "payload_size", ref->payload_size);
     if (ref->has_payload) {
@@ -1186,7 +1285,14 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
         JbSetStringOrDie(js, "stream_direction",
                 ref->stream_direction != NULL ? ref->stream_direction : "unknown");
         JbSetBoolOrDie(js, "payload_truncated", ref->truncated);
+        if (ref->truncated) {
+            JbSetStringOrDie(js, "truncated_reason", "stream_cap");
+        }
         JbSetUintOrDie(js, "stream_offset", ref->stream_offset);
+        JbSetUintOrDie(js, "stream_gap_bytes", ref->stream_gap_bytes);
+        if (ref->stream_gap_bytes > 0) {
+            JbSetStringOrDie(js, "gap_reason", "stream_gap");
+        }
     }
 
     /* Reuse Suricata's own alert object builder so gid/signature_id/rev/
@@ -1228,19 +1334,46 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
     }
 }
 
-static bool AlertUsesStreamEvidence(const PacketAlert *pa)
+static NsmbitMatchType AlertMatchType(const PacketAlert *pa)
 {
-    /* STATE_MATCH covers app-layer/frame matches; STREAM_MATCH covers raw
-     * stream payload matches.  Everything else is a packet-level match. */
-    return (pa->flags & (PACKET_ALERT_FLAG_STREAM_MATCH | PACKET_ALERT_FLAG_STATE_MATCH)) != 0;
+    /* STREAM_MATCH covers raw stream payload matches; STATE_MATCH covers
+     * app-layer/frame matches.  Everything else is a packet-level match. */
+    if ((pa->flags & PACKET_ALERT_FLAG_STREAM_MATCH) != 0) {
+        return NSMBIT_MATCH_STREAM;
+    }
+    if ((pa->flags & PACKET_ALERT_FLAG_STATE_MATCH) != 0) {
+        return NSMBIT_MATCH_STATE;
+    }
+    return NSMBIT_MATCH_PACKET;
+}
+
+static const char *MatchTypeName(NsmbitMatchType match_type)
+{
+    switch (match_type) {
+        case NSMBIT_MATCH_STREAM:
+            return "stream";
+        case NSMBIT_MATCH_STATE:
+            return "state";
+        case NSMBIT_MATCH_PACKET:
+            break;
+    }
+    return "packet";
+}
+
+static bool MatchTypeWantsStreamEvidence(NsmbitMatchType match_type)
+{
+    return match_type == NSMBIT_MATCH_STREAM || match_type == NSMBIT_MATCH_STATE;
 }
 
 static int NsmbitPacketLogger(ThreadVars *tv, void *thread_data, const Packet *p)
 {
     NsmbitPayloadRef packet_ref;
-    NsmbitPayloadRef stream_ref;
+    /* Index 0 is the client stream (to_server), index 1 the server stream
+     * (to_client).  Alerts on the same packet can name different rule
+     * directions, so each direction is built at most once independently. */
+    NsmbitPayloadRef stream_refs[2];
     bool packet_built = false;
-    bool stream_built = false;
+    bool stream_built[2] = {false, false};
     uint64_t flow_id;
 
     (void)tv;
@@ -1255,24 +1388,37 @@ static int NsmbitPacketLogger(ThreadVars *tv, void *thread_data, const Packet *p
     for (uint16_t i = 0; i < p->alerts.cnt; i++) {
         const PacketAlert *pa = &p->alerts.alerts[i];
         const NsmbitPayloadRef *ref = NULL;
+        NsmbitMatchType match_type;
+        bool wants_stream;
+        bool fallback;
 
         if (pa->s == NULL) {
             SCLogWarning("nsmbit-alert: packet has alert entry without signature; skipping");
             continue;
         }
 
+        match_type = AlertMatchType(pa);
+        wants_stream = MatchTypeWantsStreamEvidence(match_type);
+
         /* Stream/state matches are matched on the reassembled stream, so the
-         * stream is the primary evidence.  Packet-level matches, and stream
-         * matches whose stream is empty, use the current packet.  Each source
-         * is built at most once per packet; every alert still gets its own
-         * event_id and only references the object that matches its own flags. */
-        if (AlertUsesStreamEvidence(pa)) {
-            if (!stream_built) {
-                BuildStreamRef(&stream_ref, p);
-                stream_built = true;
-            }
-            if (stream_ref.has_payload) {
-                ref = &stream_ref;
+         * stream the rule inspected is the primary evidence.  Packet-level
+         * matches, and stream matches whose stream is empty or whose inspected
+         * direction is indeterminate, use the current packet.  Each source is
+         * built at most once per packet/direction; every alert still gets its
+         * own event_id and only references the object for its own flags. */
+        if (wants_stream) {
+            NsmbitStreamDirection direction;
+
+            if (InspectedStreamDirection(p, pa, &direction)) {
+                const size_t slot = direction == NSMBIT_STREAM_DIR_TO_SERVER ? 0U : 1U;
+
+                if (!stream_built[slot]) {
+                    BuildStreamRef(&stream_refs[slot], p, direction);
+                    stream_built[slot] = true;
+                }
+                if (stream_refs[slot].has_payload) {
+                    ref = &stream_refs[slot];
+                }
             }
         }
         if (ref == NULL) {
@@ -1290,7 +1436,11 @@ static int NsmbitPacketLogger(ThreadVars *tv, void *thread_data, const Packet *p
             ref = &packet_ref;
         }
 
-        EmitAlert(p, pa, ref, flow_id);
+        /* A stream/state match that could not use stream evidence must say so
+         * instead of looking like a native packet match. */
+        fallback = wants_stream && (ref->source == NULL || strcmp(ref->source, "stream") != 0);
+
+        EmitAlert(p, pa, ref, flow_id, MatchTypeName(match_type), fallback);
     }
     return 0;
 }

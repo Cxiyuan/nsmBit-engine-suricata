@@ -6,6 +6,7 @@ content-addressed payload objects to S3/MinIO:
 
     <SPOOL_DIR>/alerts.jsonl          append-only alert index (read-only)
     <SPOOL_DIR>/payloads/<sha256>     current-packet application payloads
+    <STATE_DIR>/scanner.offset        durable, line-aligned resume offset
 
 For every alert with upload_status=pending it verifies the local object size
 and SHA-256, uploads it to ``s3://<S3_BUCKET>/<S3_PREFIX>/<sha256>``, verifies
@@ -40,6 +41,21 @@ Failure behaviour:
     alert or grows memory with the backlog.  Pending jobs are retried in a fair
     rotation with per-job exponential backoff; one payload that keeps failing
     transiently cannot starve the other jobs.
+  * Restart resume: the scanner offset is persisted to
+    STATE_DIR/scanner.offset (temp file + fsync + rename + directory fsync).
+    It only advances over a contiguous prefix of lines whose work is durably
+    terminal, so an alert accepted into an in-memory job but not yet uploaded
+    is not skipped: after a restart the reader resumes at the earliest
+    un-finished line and replays it.  Resuming is accepted only when the
+    persisted path, inode and device still match alerts.jsonl and the offset
+    is within its size; a replaced/shrunk/unreadable file or offset resets to
+    0 with an explicit log (never silently).  A failure to persist the offset
+    raises StateWriteError and the uploader exits non-zero; it never silently
+    skips the accepted line.  upload_state.jsonl remains append-only; events
+    already recorded as uploaded in the bounded state index are skipped
+    without appending a duplicate uploaded row.  Spool/state retention is a
+    deployment responsibility (see README); the uploader does not delete or
+    rotate alerts.jsonl/upload_state.jsonl.
   * remote content verification: uploaded requires HEAD success with a
     sha256 metadata equal to the local payload digest. A missing or
     mismatched sha256 is re-GET-computed and compared before marking uploaded;
@@ -282,6 +298,10 @@ class Config:
     @property
     def failures_path(self) -> str:
         return os.path.join(self.state_dir, "failures.log")
+
+    @property
+    def scanner_offset_path(self) -> str:
+        return os.path.join(self.state_dir, "scanner.offset")
 
     def key_for(self, payload_id: str) -> str:
         return f"{self.s3_prefix}/{payload_id}" if self.s3_prefix else payload_id
@@ -744,34 +764,176 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-class AlertScanner:
-    """Incremental reader for the append-only alerts.jsonl file.
+def _fsync_dir(path: str) -> None:
+    """Fsync a directory so a rename into it is durable across power loss."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-    ``scan()`` yields ``(line, end_offset)`` and does *not* advance the
-    committed offset itself.  The caller calls ``commit(end_offset)`` only
-    after it has accepted the line (queued it, recorded it, or determined it
-    needs no work).  If the caller stops on memory backpressure without
-    committing, the next ``scan()`` starts at the same unconsumed line, so
-    backpressure never loses an alert or skips it silently.
+
+class AlertScanner:
+    """Incremental reader for append-only alerts.jsonl with a durable offset.
+
+    ``scan()`` yields ``(line, end_offset)`` and does not advance anything
+    itself.  The caller reports every consumed line through one of:
+
+      * ``commit_done(end_offset)`` -- the line needs no further work (already
+        uploaded, duplicate, no payload, unusable) or its terminal state row
+        has just been fsynced;
+      * ``commit_deferred(end_offset)`` -- the line was accepted into an
+        in-memory upload job whose durable state row does not exist yet;
+      * ``complete_deferred(end_offset)`` -- a previously deferred line reached
+        a durably recorded terminal state (uploaded or final failed).
+
+    The persisted offset never passes a line that is not durably complete:
+    while any deferred line exists the durable offset stays at the start of
+    the earliest one, so a restart replays accepted-but-not-uploaded alerts
+    instead of losing them.  When no deferred line remains, the durable offset
+    moves to the current read position, which turns a restart into a no-op for
+    already-processed history.
+
+    The offset file is a single small JSON line:
+
+        {"version":1,"alerts_path":"...","inode":N,"device":N,
+         "offset":N,"updated_ts":"..."}
+
+    It is replaced atomically (same-directory temp file, fsync, rename,
+    directory fsync).  A failure to write it raises StateWriteError: the
+    uploader never silently skips a line it accepted.
     """
 
-    def __init__(self, path: str) -> None:
-        self.path = path
+    OFFSET_VERSION = 1
+
+    def __init__(self, cfg: "Config") -> None:
+        self.cfg = cfg
+        self.path = cfg.alerts_path
         self.offset = 0
+        # Last offset that is known to be durable on disk.  Never advances past
+        # the start of an un-finished (deferred) alert line.
+        self.durable_offset = 0
         self.inode: Optional[int] = None
+        self.device: Optional[int] = None
+        # end_offset -> start_offset for alert lines accepted into upload jobs
+        # that have not reached a durable terminal state yet.  Insertion order
+        # is scan order, so the first entry holds the earliest start offset.
+        self._deferred: "OrderedDict[int, int]" = OrderedDict()
+        self._load_offset()
+
+    def _load_offset(self) -> None:
+        path = self.cfg.scanner_offset_path
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(65536)
+        except FileNotFoundError:
+            LOG.info("no persisted scanner offset at %s; starting at 0", path)
+            return
+        except OSError as exc:
+            LOG.warning("cannot read persisted scanner offset %s (%s); starting at 0",
+                        path, exc)
+            return
+        try:
+            item = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            LOG.warning("persisted scanner offset %s is not valid JSON (%s); starting at 0",
+                        path, exc)
+            return
+        if not isinstance(item, dict):
+            LOG.warning("persisted scanner offset %s is not a JSON object; starting at 0",
+                        path)
+            return
+        if item.get("version") != self.OFFSET_VERSION:
+            LOG.warning("persisted scanner offset %s has unsupported version %r; starting at 0",
+                        path, item.get("version"))
+            return
+        stored_path = item.get("alerts_path")
+        stored_inode = item.get("inode")
+        stored_device = item.get("device")
+        stored_offset = item.get("offset")
+        if (not isinstance(stored_path, str)
+                or not isinstance(stored_inode, int)
+                or not isinstance(stored_device, int)
+                or not isinstance(stored_offset, int)
+                or stored_offset < 0):
+            LOG.warning("persisted scanner offset %s lacks valid path/inode/device/offset; "
+                        "starting at 0", path)
+            return
+        if stored_path != self.path:
+            LOG.warning("persisted scanner offset is for %s, not %s; starting at 0",
+                        stored_path, self.path)
+            return
+        try:
+            stat = os.stat(self.path)
+        except FileNotFoundError:
+            LOG.warning("persisted scanner offset %d exists but %s is missing; starting at 0",
+                        stored_offset, self.path)
+            return
+        except OSError as exc:
+            LOG.warning("cannot stat %s to validate the persisted offset (%s); starting at 0",
+                        self.path, exc)
+            return
+        if stat.st_ino != stored_inode or stat.st_dev != stored_device:
+            LOG.warning(
+                "alert file %s was replaced (inode/device %d/%d, persisted %d/%d); "
+                "starting at 0", self.path, stat.st_ino, stat.st_dev,
+                stored_inode, stored_device,
+            )
+            return
+        if stored_offset > stat.st_size:
+            LOG.warning("alert file %s shrank to %d bytes, below persisted offset %d; "
+                        "starting at 0", self.path, stat.st_size, stored_offset)
+            return
+        if stored_offset > 0:
+            try:
+                with open(self.path, "rb") as fh:
+                    fh.seek(stored_offset - 1)
+                    preceding = fh.read(1)
+            except OSError as exc:
+                LOG.warning("cannot verify line alignment of persisted offset %d (%s); "
+                            "starting at 0", stored_offset, exc)
+                return
+            if preceding != b"\n":
+                LOG.warning("persisted offset %d is not line-aligned in %s; starting at 0",
+                            stored_offset, self.path)
+                return
+        self.offset = stored_offset
+        self.durable_offset = stored_offset
+        self.inode = stat.st_ino
+        self.device = stat.st_dev
+        LOG.info("resuming alerts at persisted offset %d", stored_offset)
+
+    def _reset_file(self) -> None:
+        """Forget the current file identity and deferred tracking after a
+        replacement/shrink.  Queued jobs still upload their payload; the new
+        file is scanned from 0."""
+        self.offset = 0
+        self.durable_offset = 0
+        self._deferred.clear()
+        self.inode = None
+        self.device = None
 
     def scan(self) -> Iterable[tuple[bytes, int]]:
         try:
             stat = os.stat(self.path)
         except FileNotFoundError:
             return
+        except OSError as exc:
+            LOG.warning("cannot stat alert file %s: %s", self.path, exc)
+            return
         if self.inode is not None and stat.st_ino != self.inode:
             LOG.warning("alert file replaced/rotated; restarting from offset 0")
-            self.offset = 0
+            self._reset_file()
+        if self.device is not None and stat.st_dev != self.device:
+            LOG.warning("alert file moved to another device; restarting from offset 0")
+            self._reset_file()
         self.inode = stat.st_ino
+        self.device = stat.st_dev
         if stat.st_size < self.offset:
             LOG.warning("alert file shrank; restarting from offset 0")
-            self.offset = 0
+            self._reset_file()
+            self.inode = stat.st_ino
+            self.device = stat.st_dev
         with open(self.path, "rb") as fh:
             fh.seek(self.offset)
             while True:
@@ -785,10 +947,90 @@ class AlertScanner:
                     break
                 yield line, fh.tell()
 
-    def commit(self, end_offset: int) -> None:
-        """Advance the committed offset past an accepted line."""
-        if end_offset > self.offset:
-            self.offset = end_offset
+    def commit_done(self, end_offset: int) -> None:
+        """Mark a read line as durably complete (no further work needed)."""
+        if end_offset <= self.offset:
+            return
+        self.offset = end_offset
+        self._persist_durable()
+
+    def commit_deferred(self, end_offset: int) -> None:
+        """Mark a read line as accepted into an in-memory upload job."""
+        if end_offset <= self.offset:
+            return
+        start = self.offset
+        self.offset = end_offset
+        self._deferred[end_offset] = start
+        # The durable offset stays at the start of this (and any earlier)
+        # deferred line, so a restart replays it instead of skipping it.
+
+    def complete_deferred(self, end_offset: int) -> None:
+        """Mark a previously deferred line as durably terminal."""
+        if self._deferred.pop(end_offset, None) is None:
+            LOG.warning("durable completion reported for untracked alert offset %d",
+                        end_offset)
+            return
+        self._persist_durable()
+
+    def _persist_durable(self) -> None:
+        if self._deferred:
+            candidate = next(iter(self._deferred.values()))
+        else:
+            candidate = self.offset
+        if candidate <= self.durable_offset:
+            return
+        self._write_offset(candidate)
+        self.durable_offset = candidate
+
+    def _write_offset(self, offset: int) -> None:
+        inode = self.inode
+        device = self.device
+        if inode is None or device is None:
+            try:
+                stat = os.stat(self.path)
+            except OSError as exc:
+                raise StateWriteError(
+                    f"cannot stat alert file {self.path} before persisting offset: {exc}"
+                ) from exc
+            inode, device = stat.st_ino, stat.st_dev
+            self.inode, self.device = inode, device
+        entry = {
+            "version": self.OFFSET_VERSION,
+            "alerts_path": self.path,
+            "inode": inode,
+            "device": device,
+            "offset": offset,
+            "updated_ts": _utc_now(),
+        }
+        data = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
+        path = self.cfg.scanner_offset_path
+        directory = os.path.dirname(path) or "."
+        tmp = path + ".tmp"
+        fd: Optional[int] = None
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o640)
+            _write_all(fd, data)
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            os.replace(tmp, path)
+            _fsync_dir(directory)
+        except OSError as exc:
+            raise StateWriteError(
+                f"cannot persist scanner offset to {path}: {exc}"
+            ) from exc
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError as close_exc:
+                    LOG.warning("cannot close scanner offset temp %s: %s", tmp, close_exc)
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                LOG.warning("cannot remove scanner offset temp %s: %s", tmp, exc)
 
 
 @dataclass(frozen=True)
@@ -799,6 +1041,9 @@ class AlertRecord:
     minio_bucket: str
     minio_key: str
     payload_minio_path: str
+    # End offset of this alert line in alerts.jsonl; used to mark the scanner
+    # line durably complete once the event reaches a terminal state.
+    end_offset: int = 0
 
 
 @dataclass
@@ -1021,6 +1266,10 @@ def _put_object(client: object, cfg: Config, key: str, path: str, size: int, dig
 
 def _mark_uploaded(cfg: Config, state: StateStore, job: UploadJob) -> None:
     for event in job.events:
+        # A restart or duplicate line can present an event that already has a
+        # durable uploaded row.  Never append a second uploaded row for it.
+        if state.has_uploaded(event.event_id):
+            continue
         state.record(event.event_id, job.payload_id, "uploaded", job.payload_size, job.digest,
                      job.attempts, None)
 
@@ -1028,6 +1277,9 @@ def _mark_uploaded(cfg: Config, state: StateStore, job: UploadJob) -> None:
 def _mark_failed(cfg: Config, state: StateStore, failures: FailureLog, job: UploadJob,
                  error: str, permanent: bool) -> None:
     for event in job.events:
+        # Do not append a failure after an event was already recorded uploaded.
+        if state.has_uploaded(event.event_id):
+            continue
         state.record(event.event_id, job.payload_id, "failed", job.payload_size, job.digest,
                      job.attempts, error)
         failures.record(event.event_id, job.payload_id, "failed", error)
@@ -1116,7 +1368,7 @@ def _process_job(cfg: Config, client: object, state: StateStore, failures: Failu
     return True
 
 
-def _parse_alert(cfg: Config, raw: bytes) -> Optional[AlertRecord]:
+def _parse_alert(cfg: Config, raw: bytes, end_offset: int) -> Optional[AlertRecord]:
     """Parse one alert line.  Raises PermanentError for unusable records."""
     try:
         item = json.loads(raw)
@@ -1164,6 +1416,7 @@ def _parse_alert(cfg: Config, raw: bytes) -> Optional[AlertRecord]:
         minio_bucket=bucket,
         minio_key=key,
         payload_minio_path=uri,
+        end_offset=end_offset,
     )
 
 
@@ -1242,22 +1495,26 @@ def _record_size_conflict(cfg: Config, state: StateStore, failures: FailureLog,
 def _consume_known_uploaded(cfg: Config, client: object, state: StateStore,
                             failures: FailureLog, alert: AlertRecord, verified: BoundedSet,
                             pending: "OrderedDict[str, UploadJob]",
-                            queued_events: set[str]) -> bool:
+                            queued_events: set[str]) -> str:
     """Handle an alert whose payload is already known/verified uploaded.
 
     Records ``uploaded`` immediately when the durable state row or the bounded
     verified cache proves it.  With CHECK_REMOTE the payload is re-checked once
     per process before the first such event is trusted.
 
-    Returns False when a transient remote re-check means the alert must be
-    queued for retry and the bounded queue is full.  The caller then stops
-    scanning without committing the offset, so backpressure retains the line.
+    Returns ``"done"`` when the line is durably complete, ``"deferred"`` when
+    the alert was queued for retry (its offset must stay deferrable), and
+    ``"blocked"`` when the bounded queue is full (the caller must not commit
+    the line).  An event that already has an uploaded row is skipped without
+    appending a duplicate row.
     """
     payload_id = alert.payload_id
+    if state.has_uploaded(alert.event_id):
+        return "done"
     job = pending.get(payload_id)
     if job is not None and job.payload_size != alert.payload_size:
         _record_size_conflict(cfg, state, failures, alert)
-        return True
+        return "done"
     if cfg.check_remote and payload_id not in verified:
         try:
             head = _head(client, cfg, cfg.key_for(payload_id))
@@ -1266,19 +1523,23 @@ def _consume_known_uploaded(cfg: Config, client: object, state: StateStore,
             failures.record(alert.event_id, payload_id, "failed", error)
             state.record(alert.event_id, payload_id, "failed", alert.payload_size,
                          payload_id, 0, error)
-            return True
+            return "done"
         except (TransientError, AuthError):
             # Cannot verify right now: queue this event so it is retried and
             # eventually gets an uploaded row.
-            return _queue_alert(cfg, pending, queued_events, alert)
+            if not _queue_alert(cfg, pending, queued_events, alert):
+                return "blocked"
+            return "deferred"
         if head is None or not _remote_matches(head, alert.payload_size, payload_id):
             # Durable state says uploaded but remote evidence disagrees (or is
             # gone): re-upload through the normal job path.
-            return _queue_alert(cfg, pending, queued_events, alert)
+            if not _queue_alert(cfg, pending, queued_events, alert):
+                return "blocked"
+            return "deferred"
         verified.add(payload_id)
     state.record(alert.event_id, payload_id, "uploaded", alert.payload_size,
                  payload_id, 0, None)
-    return True
+    return "done"
 
 
 def _scan_alerts(cfg: Config, client: object, state: StateStore, failures: FailureLog,
@@ -1290,45 +1551,52 @@ def _scan_alerts(cfg: Config, client: object, state: StateStore, failures: Failu
     event was queued; ``blocked`` is True when scanning stopped because a queue
     bound was reached.  The blocked line is not committed, so the next scan
     starts there.  Already-uploaded, duplicate and unusable lines are consumed
-    immediately and do not consume the bounded queues.
+    immediately and do not consume the bounded queues.  Lines queued into an
+    upload job are committed as deferred; the durable scanner offset only
+    passes them after ``_process_pending_job`` records their terminal state.
     """
     accepted = False
     for raw, end_offset in scanner.scan():
         if _stop:
             break
         try:
-            alert = _parse_alert(cfg, raw)
+            alert = _parse_alert(cfg, raw, end_offset)
         except PermanentError as exc:
             error = _sanitize(cfg, exc)
             failures.record(None, None, "failed", error)
             LOG.error("skipping unusable alert line: %s", error)
-            scanner.commit(end_offset)
+            scanner.commit_done(end_offset)
             continue
         if alert is None:
-            scanner.commit(end_offset)
+            scanner.commit_done(end_offset)
             continue
-        if alert.event_id in state.uploaded_events or alert.event_id in queued_events:
-            scanner.commit(end_offset)
+        if state.has_uploaded(alert.event_id) or alert.event_id in queued_events:
+            scanner.commit_done(end_offset)
             continue
 
         payload_id = alert.payload_id
         if payload_id in state.uploaded_payloads or payload_id in verified:
-            if not _consume_known_uploaded(cfg, client, state, failures, alert, verified,
-                                           pending, queued_events):
+            action = _consume_known_uploaded(cfg, client, state, failures, alert, verified,
+                                             pending, queued_events)
+            if action == "blocked":
                 return accepted, True
-            scanner.commit(end_offset)
+            if action == "deferred":
+                scanner.commit_deferred(end_offset)
+                accepted = True
+                continue
+            scanner.commit_done(end_offset)
             continue
 
         job = pending.get(payload_id)
         if job is not None and job.payload_size != alert.payload_size:
             _record_size_conflict(cfg, state, failures, alert)
-            scanner.commit(end_offset)
+            scanner.commit_done(end_offset)
             continue
 
         if not _queue_alert(cfg, pending, queued_events, alert):
             # Backpressure: keep the offset on this line, do not consume it.
             return accepted, True
-        scanner.commit(end_offset)
+        scanner.commit_deferred(end_offset)
         accepted = True
     return accepted, False
 
@@ -1336,7 +1604,7 @@ def _scan_alerts(cfg: Config, client: object, state: StateStore, failures: Failu
 def _process_pending_job(cfg: Config, client: object, state: StateStore,
                          failures: FailureLog, pending: "OrderedDict[str, UploadJob]",
                          queued_events: set[str], verified: BoundedSet,
-                         payload_id: str) -> None:
+                         scanner: AlertScanner, payload_id: str) -> None:
     """Process one pending job; remove it on success/permanent failure.
 
     On a retryable failure the job stays in the pending set, its per-job
@@ -1373,6 +1641,10 @@ def _process_pending_job(cfg: Config, client: object, state: StateStore,
         for event in job.events:
             queued_events.discard(event.event_id)
         pending.pop(payload_id, None)
+        # The state rows are already fsynced: the alert lines can now be
+        # passed by the durable scanner offset.
+        for event in job.events:
+            scanner.complete_deferred(event.end_offset)
         return
 
     job.next_attempt = time.monotonic() + _backoff(cfg, job.attempts)
@@ -1390,7 +1662,7 @@ def run(cfg: Config) -> int:
         state = StateStore(cfg.state_path, cfg)
     except OSError as exc:
         raise ConfigError(f"cannot initialize state directory {cfg.state_dir}: {exc}") from exc
-    scanner = AlertScanner(cfg.alerts_path)
+    scanner = AlertScanner(cfg)
     try:
         client = _build_client(cfg)
     except (BotoCoreError, ValueError) as exc:
@@ -1423,7 +1695,7 @@ def run(cfg: Config) -> int:
                 if job is None or job.next_attempt > now:
                     continue
                 _process_pending_job(cfg, client, state, failures, pending,
-                                     queued_events, verified, payload_id)
+                                     queued_events, verified, scanner, payload_id)
 
             if _stop:
                 break
