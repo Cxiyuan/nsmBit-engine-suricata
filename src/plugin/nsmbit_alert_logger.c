@@ -821,8 +821,21 @@ static void NsmbitPluginInit(void)
                 strerror(errno));
     }
 
+    /* Register the packet logger while Suricata is still loading plugins.
+     * OutputPacketLoggerRegister() runs later in PostConfLoadedSetup() and
+     * OutputSetupActiveLoggers() later still in PreRunPostPrivsDropInit().
+     * The active logger list is built from the packet logger list at that
+     * point, so registering here is what makes this output active.
+     * Registering from SCOnLoggingReady() is too late: the active list has
+     * already been constructed and OutputLoggerLog() will never call us. */
+    if (SCOutputRegisterPacketLogger(LOGGER_USER, "nsmbit-alert-json", NsmbitPacketLogger,
+                NsmbitPacketCondition, NULL, NsmbitThreadInit, NsmbitThreadDeinit) != 0) {
+        FatalError("nsmbit-alert: failed to register packet logger");
+    }
+
     SCLogNotice("nsmbit-alert: initialized (spool=%s bucket=%s prefix=%s schema=%s)",
             g_spool_dir, g_bucket, g_prefix, NSMBIT_SCHEMA_VERSION);
+    SCLogNotice("nsmbit-alert: registered as the only alert output");
     g_initialized = true;
 }
 
@@ -835,13 +848,12 @@ static void NsmbitOnLoggingReady(void *arg)
     if (!g_initialized) {
         FatalError("nsmbit-alert: logging ready callback before plugin init");
     }
-    if (SCOutputRegisterPacketLogger(LOGGER_USER, "nsmbit-alert-json", NsmbitPacketLogger,
-                NsmbitPacketCondition, NULL, NsmbitThreadInit, NsmbitThreadDeinit) != 0) {
-        FatalError("nsmbit-alert: failed to register packet logger");
-    }
 
-    /* Marker is written only after the packet logger is registered, so a
-     * present marker proves the alert output is actually active. */
+    /* The packet logger was registered during plugin init, before Suricata
+     * built active_loggers.  This callback only publishes the readiness
+     * marker.  SCOnLoggingReady() runs after PreRunPostPrivsDropInit(), so a
+     * present marker shows the plugin init/registration path completed and
+     * the engine reached logging-ready. */
     if (snprintf(ready_content, sizeof(ready_content),
                 "schema_version=%s\nsuricata_version=%s\nspool=%s\nbucket=%s\nprefix=%s\n",
                 NSMBIT_SCHEMA_VERSION, SC_PACKAGE_VERSION, g_spool_dir, g_bucket, g_prefix) >=
@@ -850,11 +862,14 @@ static void NsmbitOnLoggingReady(void *arg)
     }
     WriteFileDurable(g_ready_path, g_spool_dir, ready_content);
 
-    SCLogNotice("nsmbit-alert: registered as the only alert output");
+    SCLogNotice("nsmbit-alert: logging ready; readiness marker written");
 }
 
 static void NsmbitInit(void)
 {
+    if (g_initialized) {
+        return;
+    }
     if (SCRegisterOnLoggingReady(NsmbitOnLoggingReady, NULL) != 0) {
         FatalError("nsmbit-alert: failed to register logging-ready callback");
     }
