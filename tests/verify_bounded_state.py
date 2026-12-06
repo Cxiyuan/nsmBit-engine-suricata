@@ -205,7 +205,7 @@ def test_failures_rotation(module, base: str) -> None:
 def test_state_buffer(module, base: str) -> None:
     work = subdir(base, "state-buffer")
     path = os.path.join(work, "upload_state.jsonl")
-    rows = [uploaded_row(f"event-{index:03d}", sha_for(f"payload-{index}")) for index in range(100)]
+    rows = [uploaded_row(f"event-{index:03d}", sha_for(f"payload-{index:03d}")) for index in range(100)]
     original = write_jsonl(path, rows)
     cfg = make_config(module, work, state_buffer=10)
     store = module.StateStore(path, cfg)
@@ -237,7 +237,7 @@ def test_scan_window(module, base: str) -> None:
     path = os.path.join(work, "upload_state.jsonl")
     rows = [uploaded_row("early-event", sha_for("early-payload"))]
     rows.extend(
-        uploaded_row(f"fill-{index:03d}", sha_for(f"fill-payload-{index}"))
+        uploaded_row(f"fill-{index:03d}", sha_for(f"fill-payload-{index:03d}"))
         for index in range(200)
     )
     rows.append(uploaded_row("late-event", sha_for("late-payload")))
