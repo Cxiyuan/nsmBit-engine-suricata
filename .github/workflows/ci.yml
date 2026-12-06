@@ -49,24 +49,93 @@ jobs:
           if docker ps -aq | grep -q .; then
             for id in $(docker ps -aq); do
               echo "=== container ${id} ==="
-              docker inspect --format '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}}' "$id"
+              docker inspect --format '{{.Name}} status={{.Status}} exit={{.ExitCode}}' "$id"
               if ! docker logs "$id"; then
                 echo "note: container logs unavailable for ${id}"
               fi
             done
           fi
 
-      - name: Make diagnostics readable
-        if: failure()
+      # Evidence/report preparation.  This never decides the gate: the gate is
+      # ci.sh's exit status above.  It only makes the artifacts that ci.sh
+      # already produced readable and summarizable, on success and on failure.
+      - name: Make evidence readable
+        if: always()
         run: |
           if [ -d tests/out ]; then
-            if ! sudo chmod -R a+rX tests/out; then
-              echo "warning: could not widen permissions on tests/out"
-            fi
+            sudo chmod -R a+rX tests/out
           fi
 
-      - name: Upload CI evidence on failure
-        if: failure()
+      - name: Build evidence summary
+        if: always()
+        run: |
+          mkdir -p tests/out
+          {
+            echo "# engine-suricata CI evidence summary"
+            echo "run_id: ${GITHUB_RUN_ID:-unknown}"
+            echo "run_attempt: ${GITHUB_RUN_ATTEMPT:-unknown}"
+            echo "head_sha: ${GITHUB_SHA:-unknown}"
+            echo
+            echo "## alerts.jsonl snapshots"
+            find tests/out -type f -name alerts.jsonl | sort | while IFS= read -r f; do
+              printf '%s lines=%s bytes=%s sha256=%s\n' "$f" \
+                "$(wc -l < "$f")" "$(wc -c < "$f")" "$(sha256sum "$f" | awk '{print $1}')"
+            done
+            echo
+            echo "## upload_state.jsonl snapshots"
+            find tests/out -type f -name upload_state.jsonl | sort | while IFS= read -r f; do
+              printf '%s lines=%s bytes=%s sha256=%s\n' "$f" \
+                "$(wc -l < "$f")" "$(wc -c < "$f")" "$(sha256sum "$f" | awk '{print $1}')"
+            done
+            echo
+            echo "## object snapshot after MinIO recovery"
+            if [ -f tests/out/objects-after-recovery.json ]; then
+              sha256sum tests/out/objects-after-recovery.json
+              cat tests/out/objects-after-recovery.json
+            else
+              echo "MISSING"
+            fi
+            echo
+            echo "## explicit coverage gaps"
+            if [ -f tests/out/coverage-gaps.txt ]; then
+              cat tests/out/coverage-gaps.txt
+            else
+              echo "MISSING"
+            fi
+          } > tests/out/evidence-summary.txt
+          cat tests/out/evidence-summary.txt
+
+      - name: Verify success evidence bundle
+        if: success()
+        run: |
+          missing=0
+          for path in \
+            tests/out/engine-basic/spool/alerts.jsonl \
+            tests/out/engine-stream/spool/alerts.jsonl \
+            tests/out/engine-stream_limit/spool/alerts.jsonl \
+            tests/out/engine-flow_timeout/spool/alerts.jsonl \
+            tests/out/engine-app_state/spool/alerts.jsonl \
+            tests/out/engine-to_client/spool/alerts.jsonl \
+            tests/out/engine-icmp_no_payload/spool/alerts.jsonl \
+            tests/out/engine-jumbo/spool/alerts.jsonl \
+            tests/out/engine-stress/spool/alerts.jsonl \
+            tests/out/engine-stress_workers/spool/alerts.jsonl \
+            tests/out/uploader-state-down/upload_state.jsonl \
+            tests/out/objects-after-recovery.json \
+            tests/out/evidence-summary.txt; do
+            if [ ! -s "$path" ]; then
+              echo "::error::successful run is missing required evidence: $path"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      # Retention: tests/out is only an artifact for review.  This workflow
+      # does not prune the engine spool, uploader state or MinIO objects;
+      # deployment-side retention (bucket lifecycle/WORM, disk quotas) is a
+      # documented prerequisite and is intentionally not implemented here.
+      - name: Upload CI evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: engine-suricata-ci-evidence

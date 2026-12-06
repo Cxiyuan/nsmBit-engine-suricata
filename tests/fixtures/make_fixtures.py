@@ -15,21 +15,36 @@ Scenarios (one pcap per scenario):
              base, not a single packet and not an arrival-order concatenation.
   stream_limit  One TCP stream larger than the configured stream-evidence cap;
              the alert must store a truncated prefix and set payload_truncated.
+  flow_timeout  Short TCP flow with a permanent gap: only the flow-timeout
+             pseudo packet can inspect the token-bearing tail, so pkt_src must
+             be "stream (flow timeout)", pcap_cnt must be 0, and the evidence
+             must be seg1 + "[N bytes missing]" + seg2.
+  app_state  DNS app-layer query (STATE_MATCH, UDP packet evidence) and an HTTP
+             app-layer request (STATE_MATCH, TCP stream evidence parsed on the
+             flow-timeout pseudo packet).
+  to_client  Server-to-client response hit, only inspectable on the to_client
+             flow-timeout pseudo packet; stream_direction must be to_client.
+  icmp_no_payload  ICMP echo hits with and without payload bytes; non TCP/UDP
+             matches must be payload_source=none with no object.
   jumbo      One 6000-byte UDP application payload (single Ethernet frame).
   stress     100 independent UDP alerts, one per packet, for JSONL integrity.
+  stress_workers  The same frames, run by CI with --runmode autofp and more
+             than one FlowWorker thread to exercise the alert-writer mutex.
   negative   Benign UDP/TCP traffic that matches no rule (zero alerts).
 
 Evidence contract (D-074):
   * UDP/packet-level hits store the current packet application payload and are
     marked payload_source=packet.
-  * TCP hits are inspected by Suricata's stream engine.  Every TCP data flow
-    below is therefore acknowledged by the server (ACK of the highest
-    contiguous client byte) so the reassembled stream is available when the
-    alert is raised instead of falling back to a payload-less flow-timeout
-    pseudo packet.  Those alerts are marked payload_source=stream and store the
-    to-server reassembled stream bytes from the stream base.
+  * TCP hits are inspected by Suricata's stream engine.  TCP data flows are
+    acknowledged by the server (ACK of the highest contiguous client byte) so
+    the reassembled stream is available to StreamReassembleLog().  With the
+    deterministic 2560-byte chunk size, short flows are inspected on the
+    flow-timeout pseudo packet at pcap end; that is the expected placement and
+    the verifier asserts the pseudo-packet fields there, not a packet payload.
   * A pure SYN hit has neither stream nor packet payload, so it must be
     payload_source=none / upload_status=no_payload.
+  * Non TCP/UDP hits (ICMP) are explicitly no_payload even when the packet
+    carries bytes, because only TCP/UDP application payload may be stored.
 
 The manifest records the exact expected evidence bytes (base64), sha256, size,
 the evidence source/direction/truncation, rules and per-case expected alerts;
@@ -62,6 +77,7 @@ SERVER_IP_STR = "198.51.100.10"
 
 IPPROTO_TCP = 6
 IPPROTO_UDP = 17
+IPPROTO_ICMP = 1
 
 # TCP flag bits.
 FIN = 0x01
@@ -82,6 +98,11 @@ SID_OOO = 1000108
 SID_RETX = 1000109
 SID_STRESS = 1000110
 SID_STREAM_LIMIT = 1000111
+SID_FLOW_TIMEOUT = 1000120
+SID_DNS_STATE = 1000121
+SID_HTTP_STATE = 1000122
+SID_TO_CLIENT = 1000123
+SID_ICMP = 1000124
 
 # Application payloads. Every marker is unique per scenario so a stray match
 # is immediately visible.
@@ -113,6 +134,66 @@ PAYLOAD_STREAM_LIMIT = (
 )
 if len(PAYLOAD_STREAM_LIMIT) != STREAM_LIMIT_STREAM_SIZE:
     raise RuntimeError("stream-limit fixture payload has the wrong size")
+
+# --- flow-timeout pseudo-packet fixture ------------------------------------
+# A short to-server flow (well below the 2560-byte chunk size) whose tail sits
+# beyond a permanent sequence gap and is only ACKed up to the first segment.
+# Raw reassembly can inspect the first segment but not the token segment until
+# the flow is flushed, so the alert must be raised on a flow-timeout pseudo
+# packet (pkt_src "stream (flow timeout)", pcap_cnt 0) and the stream evidence
+# must be seg1 + "[<gap> bytes missing]" + seg2 from the stream base.
+FLOW_TIMEOUT_DPORT = 10020
+FLOW_TIMEOUT_GAP_BYTES = 40
+PAYLOAD_FLOW_TIMEOUT_SEG1 = b"NSMBIT-SUR|FLOW_TIMEOUT_SEG1|" + b"a" * 12
+PAYLOAD_FLOW_TIMEOUT_SEG2 = b"NSMBIT-SUR|FLOW_TIMEOUT_TOKEN|" + b"b" * 12
+GAP_MARKER = f"[{FLOW_TIMEOUT_GAP_BYTES} bytes missing]".encode("ascii")
+PAYLOAD_FLOW_TIMEOUT_EVIDENCE = (
+    PAYLOAD_FLOW_TIMEOUT_SEG1 + GAP_MARKER + PAYLOAD_FLOW_TIMEOUT_SEG2
+)
+if b"FLOW_TIMEOUT_TOKEN" not in PAYLOAD_FLOW_TIMEOUT_SEG2:
+    raise RuntimeError("flow-timeout token must live in the post-gap segment")
+if b"FLOW_TIMEOUT_TOKEN" in PAYLOAD_FLOW_TIMEOUT_SEG1:
+    raise RuntimeError("flow-timeout token must not live in the pre-gap segment")
+
+# --- app-layer state-match fixtures ---------------------------------------
+DNS_STATE_DPORT = 53
+DNS_STATE_NAME = "nsmbit-state-token.example.test"
+HTTP_STATE_DPORT = 80
+PAYLOAD_HTTP_STATE = (
+    b"PUT /nsmbit-state-token HTTP/1.1\r\n"
+    b"Host: state.example.test\r\n"
+    b"User-Agent: nsmbit-ci\r\n"
+    b"Content-Length: 0\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+)
+if b"/nsmbit-state-token" not in PAYLOAD_HTTP_STATE:
+    raise RuntimeError("HTTP state fixture must contain the rule token")
+
+# --- to-client direction fixture ------------------------------------------
+TO_CLIENT_DPORT = 10014
+PAYLOAD_TO_CLIENT_REQUEST = b"NSMBIT-SUR|TO_CLIENT_REQUEST_NO_TOKEN|" + b"q" * 10
+PAYLOAD_TO_CLIENT_RESPONSE = b"NSMBIT-SUR|TO_CLIENT_TOKEN|server-response|" + b"r" * 16
+
+# --- non TCP/UDP fixture ---------------------------------------------------
+ICMP_ID = 4242
+PAYLOAD_ICMP = b"NSMBIT-SUR|ICMP_PAYLOAD_NOT_STORED|" + b"i" * 8
+
+
+def dns_query_payload(name: str, txid: int = 0x4E53) -> bytes:
+    """A minimal standard DNS query; the qname carries the rule token."""
+    qname = b"".join(
+        bytes([len(label)]) + label.encode("ascii") for label in name.split(".")
+    )
+    qname += b"\x00"
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    question = qname + struct.pack("!HH", 1, 1)  # QTYPE A, QCLASS IN
+    return header + question
+
+
+PAYLOAD_DNS_STATE = dns_query_payload(DNS_STATE_NAME)
+if b"nsmbit-state-token" not in PAYLOAD_DNS_STATE:
+    raise RuntimeError("DNS state fixture must contain the rule token")
 
 JUMBO_PREFIX = b"NSMBIT-SUR|JUMBO|"
 JUMBO_MARKER = b"JUMBO_END_TOKEN"
@@ -215,6 +296,23 @@ def tcp_packet(
     return ethernet_ipv4(src_ip, dst_ip, IPPROTO_TCP, segment, ip_id)
 
 
+def icmp_echo_request(
+    src_ip: bytes,
+    dst_ip: bytes,
+    ident: int,
+    seq: int,
+    payload: bytes,
+    ip_id: int,
+) -> bytes:
+    """IPv4 ICMP echo request (type 8).  It is deliberately not TCP/UDP and
+    may carry payload bytes that the plugin must never treat as evidence."""
+    header = struct.pack("!BBHHH", 8, 0, 0, ident & 0xFFFF, seq & 0xFFFF)
+    message = header + payload
+    value = checksum(message)
+    message = message[:2] + struct.pack("!H", value) + message[4:]
+    return ethernet_ipv4(src_ip, dst_ip, IPPROTO_ICMP, message, ip_id)
+
+
 class Builder:
     def __init__(self) -> None:
         self.frames: list[bytes] = []
@@ -280,6 +378,30 @@ class Builder:
             SERVER_IP,
             sport,
             dport,
+            seq,
+            ack,
+            flags,
+            payload,
+            self.next_ip_id(),
+        )
+        self.append(frame)
+        return frame
+
+    def server_data(
+        self,
+        sport: int,
+        dport: int,
+        seq: int,
+        ack: int,
+        payload: bytes,
+        flags: int = PSH | ACK,
+    ) -> bytes:
+        """Server-to-client data (to_client direction)."""
+        frame = tcp_packet(
+            SERVER_IP,
+            CLIENT_IP,
+            dport,
+            sport,
             seq,
             ack,
             flags,
@@ -378,6 +500,21 @@ def rules_text() -> str:
             'alert tcp any any -> any 10013 (msg:"NSMBIT SUR STREAM LIMIT"; '
             'flow:to_server,established; content:"LIMIT_TRUNC_TOKEN"; sid:1000111; rev:1; '
             "classtype:misc-activity;)",
+            'alert tcp any any -> any 10020 (msg:"NSMBIT SUR FLOW TIMEOUT"; '
+            'flow:to_server,established; content:"FLOW_TIMEOUT_TOKEN"; sid:1000120; rev:1; '
+            "classtype:misc-activity;)",
+            'alert dns any any -> any any (msg:"NSMBIT SUR DNS STATE"; '
+            'dns.query; content:"nsmbit-state-token"; sid:1000121; rev:1; '
+            "classtype:misc-activity;)",
+            'alert http any any -> any any (msg:"NSMBIT SUR HTTP STATE"; '
+            'flow:to_server,established; http.method; content:"PUT"; '
+            'http.uri; content:"/nsmbit-state-token"; sid:1000122; rev:1; '
+            "classtype:misc-activity;)",
+            'alert tcp any 10014 -> any any (msg:"NSMBIT SUR TO CLIENT"; '
+            'flow:to_client,established; content:"TO_CLIENT_TOKEN"; sid:1000123; rev:1; '
+            "classtype:misc-activity;)",
+            'alert icmp any any -> any any (msg:"NSMBIT SUR ICMP NO PAYLOAD"; '
+            "icmp_id:4242; sid:1000124; rev:1; classtype:misc-activity;)",
             'alert udp any any -> any 10010 (msg:"NSMBIT SUR STRESS"; '
             'content:"STRESS_TOKEN"; sid:1000110; rev:1; '
             "classtype:misc-activity;)",
@@ -397,8 +534,8 @@ def payload_entry(data: bytes) -> dict:
 def expected(
     sid: int,
     payload_name,
-    sport: int,
-    dport: int,
+    sport,
+    dport,
     proto: str,
     source: str,
     stream_direction=None,
@@ -410,6 +547,11 @@ def expected(
     for stream evidence (the direction whose reassembled bytes are stored).
     payload_truncated is always recorded so a packet/none alert cannot silently
     claim stream truncation.
+
+    TCP/UDP alerts must carry source/destination ports.  Non TCP/UDP protocols
+    (for example ICMP) have no EVE ports at all, so sport/dport must be None
+    and the evidence source is always "none" (no application payload is
+    persisted for them).
     """
     if source not in {"packet", "stream", "none"}:
         raise RuntimeError(f"invalid payload_source {source!r}")
@@ -417,6 +559,14 @@ def expected(
         raise RuntimeError("stream_direction is only valid for stream evidence")
     if source != "stream" and truncated:
         raise RuntimeError("payload_truncated is only valid for stream evidence")
+    if proto in {"TCP", "UDP"}:
+        if sport is None or dport is None:
+            raise RuntimeError(f"{proto} alert must carry source/destination ports")
+    else:
+        if sport is not None or dport is not None:
+            raise RuntimeError(f"{proto} alert must not carry source/destination ports")
+        if source != "none":
+            raise RuntimeError(f"{proto} alert must not claim payload evidence")
     item = {
         "sid": sid,
         "payload": payload_name,
@@ -458,6 +608,16 @@ def main(argv: list[str]) -> int:
         # the prefix from the stream base and payload_truncated must be true.
         "stream_limit_prefix": payload_entry(PAYLOAD_STREAM_LIMIT[:STREAM_LIMIT_BYTES]),
         "stream_limit_full": payload_entry(PAYLOAD_STREAM_LIMIT),
+        # Flow-timeout evidence: seg1 + "[N bytes missing]" + seg2.
+        "flow_timeout_seg1": payload_entry(PAYLOAD_FLOW_TIMEOUT_SEG1),
+        "flow_timeout_seg2": payload_entry(PAYLOAD_FLOW_TIMEOUT_SEG2),
+        "flow_timeout_evidence": payload_entry(PAYLOAD_FLOW_TIMEOUT_EVIDENCE),
+        # App-layer state-match evidence (DNS packet payload, HTTP stream).
+        "dns_state": payload_entry(PAYLOAD_DNS_STATE),
+        "http_state": payload_entry(PAYLOAD_HTTP_STATE),
+        # to_client stream evidence.
+        "to_client_request": payload_entry(PAYLOAD_TO_CLIENT_REQUEST),
+        "to_client_response": payload_entry(PAYLOAD_TO_CLIENT_RESPONSE),
         "jumbo": payload_entry(PAYLOAD_JUMBO),
         "negative_udp": payload_entry(PAYLOAD_NEGATIVE_UDP),
         "negative_tcp": payload_entry(PAYLOAD_NEGATIVE_TCP),
@@ -530,8 +690,9 @@ def main(argv: list[str]) -> int:
 
     # --- stream_limit.pcap --------------------------------------------------
     # One 1024-byte to-server stream, larger than the configured 512-byte cap.
-    # The match token is at offset 100, inside the retained prefix.  ci.sh only
-    # runs this case when the plugin implements EVIDENCE_STREAM_MAX_BYTES.
+    # The match token is at offset 100, inside the retained prefix.  ci.sh runs
+    # this case unconditionally: if the plugin stops honoring
+    # EVIDENCE_STREAM_MAX_BYTES or stops truncating, the verifier fails.
     stream_limit = Builder()
     seq, ack = stream_limit.handshake(40013, STREAM_LIMIT_PORT)
     stream_limit.tcp_data(40013, STREAM_LIMIT_PORT, seq, ack, PAYLOAD_STREAM_LIMIT)
@@ -542,6 +703,84 @@ def main(argv: list[str]) -> int:
         ack,
     )
     stream_limit.write(os.path.join(outdir, "stream_limit.pcap"))
+
+    # --- flow_timeout.pcap ---------------------------------------------------
+    # Short (< 2560 byte) to-server flow with a permanent gap.  seg1 is ACKed,
+    # the token-bearing seg2 is not contiguous and cannot be raw-inspected
+    # before the flow is flushed.  The alert must therefore come from the
+    # flow-timeout pseudo packet (PKT_SRC_FFR) and its stream evidence must be
+    # the reassembled seg1 + gap marker + seg2.  This stays deterministic even
+    # if the deployment chunk size is 0 (immediate inspection) because the
+    # post-gap segment is unreachable for inline raw inspection in either
+    # configuration.
+    flow_timeout = Builder()
+    ft_client_seq, ft_server_seq = flow_timeout.handshake(40020, FLOW_TIMEOUT_DPORT)
+    flow_timeout.tcp_data(
+        40020,
+        FLOW_TIMEOUT_DPORT,
+        ft_client_seq,
+        ft_server_seq,
+        PAYLOAD_FLOW_TIMEOUT_SEG1,
+    )
+    flow_timeout.tcp_data(
+        40020,
+        FLOW_TIMEOUT_DPORT,
+        ft_client_seq + len(PAYLOAD_FLOW_TIMEOUT_SEG1) + FLOW_TIMEOUT_GAP_BYTES,
+        ft_server_seq,
+        PAYLOAD_FLOW_TIMEOUT_SEG2,
+    )
+    # ACK only the contiguous first segment; the gap stays un-filled and the
+    # tail stays un-ACKed, so the only inspection point is the flow flush.
+    flow_timeout.server_ack(
+        40020,
+        FLOW_TIMEOUT_DPORT,
+        ft_client_seq + len(PAYLOAD_FLOW_TIMEOUT_SEG1),
+        ft_server_seq,
+    )
+    flow_timeout.write(os.path.join(outdir, "flow_timeout.pcap"))
+
+    # --- app_state.pcap ------------------------------------------------------
+    # UDP DNS query (app-layer rule, STATE_MATCH on the wire packet) plus an
+    # unACKed TCP HTTP request (app-layer rule, STATE_MATCH raised when the
+    # request is parsed on the flow-timeout pseudo packet).
+    app_state = Builder()
+    app_state.append(
+        udp_packet(40030, DNS_STATE_DPORT, PAYLOAD_DNS_STATE, app_state.next_ip_id())
+    )
+    http_cseq, http_sseq = app_state.handshake(40031, HTTP_STATE_DPORT)
+    app_state.tcp_data(40031, HTTP_STATE_DPORT, http_cseq, http_sseq, PAYLOAD_HTTP_STATE)
+    app_state.write(os.path.join(outdir, "app_state.pcap"))
+
+    # --- to_client.pcap ------------------------------------------------------
+    # Server-to-client response data, never ACKed.  The to_client pseudo packet
+    # at flow flush is the only inspection point, so stream_direction must be
+    # to_client and the evidence must be the server stream.
+    to_client = Builder()
+    tc_cseq, tc_sseq = to_client.handshake(40014, TO_CLIENT_DPORT)
+    to_client.tcp_data(40014, TO_CLIENT_DPORT, tc_cseq, tc_sseq, PAYLOAD_TO_CLIENT_REQUEST)
+    to_client.server_data(
+        40014,
+        TO_CLIENT_DPORT,
+        tc_sseq,
+        tc_cseq + len(PAYLOAD_TO_CLIENT_REQUEST),
+        PAYLOAD_TO_CLIENT_RESPONSE,
+    )
+    to_client.write(os.path.join(outdir, "to_client.pcap"))
+
+    # --- icmp_no_payload.pcap ------------------------------------------------
+    # Two ICMP echo requests match one packet-level rule.  One carries payload
+    # bytes, one carries none; neither may produce a payload object because the
+    # evidence contract only stores TCP/UDP application payload.
+    icmp = Builder()
+    icmp.append(
+        icmp_echo_request(
+            CLIENT_IP, SERVER_IP, ICMP_ID, 1, PAYLOAD_ICMP, icmp.next_ip_id()
+        )
+    )
+    icmp.append(
+        icmp_echo_request(CLIENT_IP, SERVER_IP, ICMP_ID, 2, b"", icmp.next_ip_id())
+    )
+    icmp.write(os.path.join(outdir, "icmp_no_payload.pcap"))
 
     # --- jumbo.pcap ---------------------------------------------------------
     jumbo = Builder()
@@ -554,6 +793,9 @@ def main(argv: list[str]) -> int:
         data = base64.b64decode(payloads[name]["b64"])
         stress.append(udp_packet(41000 + index, STRESS_PORT, data, stress.next_ip_id()))
     stress.write(os.path.join(outdir, "stress.pcap"))
+    # Same frames; CI runs this copy with --runmode autofp and an explicit
+    # detect-thread-ratio so several FlowWorker threads write alerts at once.
+    stress.write(os.path.join(outdir, "stress_workers.pcap"))
 
     # --- negative.pcap ------------------------------------------------------
     negative = Builder()
@@ -661,6 +903,76 @@ def main(argv: list[str]) -> int:
                 ),
             ],
         },
+        "flow_timeout": {
+            "pcap": "flow_timeout.pcap",
+            "flow_timeout": {
+                "gap_bytes": FLOW_TIMEOUT_GAP_BYTES,
+                "token": "FLOW_TIMEOUT_TOKEN",
+                "seg1": "flow_timeout_seg1",
+                "seg2": "flow_timeout_seg2",
+                "evidence": "flow_timeout_evidence",
+            },
+            "expect_alerts": [
+                expected(
+                    SID_FLOW_TIMEOUT,
+                    "flow_timeout_evidence",
+                    40020,
+                    FLOW_TIMEOUT_DPORT,
+                    "TCP",
+                    "stream",
+                    stream_direction="to_server",
+                ),
+            ],
+        },
+        "app_state": {
+            "pcap": "app_state.pcap",
+            "app_state": {
+                "dns_token": "nsmbit-state-token",
+                "http_token": "/nsmbit-state-token",
+                "http_method": "PUT",
+            },
+            "expect_alerts": [
+                expected(
+                    SID_DNS_STATE,
+                    "dns_state",
+                    40030,
+                    DNS_STATE_DPORT,
+                    "UDP",
+                    "packet",
+                ),
+                expected(
+                    SID_HTTP_STATE,
+                    "http_state",
+                    40031,
+                    HTTP_STATE_DPORT,
+                    "TCP",
+                    "stream",
+                    stream_direction="to_server",
+                ),
+            ],
+        },
+        "to_client": {
+            "pcap": "to_client.pcap",
+            "expect_alerts": [
+                expected(
+                    SID_TO_CLIENT,
+                    "to_client_response",
+                    TO_CLIENT_DPORT,
+                    40014,
+                    "TCP",
+                    "stream",
+                    stream_direction="to_client",
+                ),
+            ],
+        },
+        "icmp_no_payload": {
+            "pcap": "icmp_no_payload.pcap",
+            "icmp": {"ident": ICMP_ID, "matched_payload_bytes": len(PAYLOAD_ICMP)},
+            "expect_alerts": [
+                expected(SID_ICMP, None, None, None, "ICMP", "none"),
+                expected(SID_ICMP, None, None, None, "ICMP", "none"),
+            ],
+        },
         "jumbo": {
             "pcap": "jumbo.pcap",
             "expect_alerts": [
@@ -669,6 +981,13 @@ def main(argv: list[str]) -> int:
         },
         "stress": {
             "pcap": "stress.pcap",
+            "expect_alerts": [
+                expected(SID_STRESS, name, 41000 + index, STRESS_PORT, "UDP", "packet")
+                for index, name in enumerate(stress_payloads)
+            ],
+        },
+        "stress_workers": {
+            "pcap": "stress_workers.pcap",
             "expect_alerts": [
                 expected(SID_STRESS, name, 41000 + index, STRESS_PORT, "UDP", "packet")
                 for index, name in enumerate(stress_payloads)
@@ -696,6 +1015,11 @@ def main(argv: list[str]) -> int:
             "retx": SID_RETX,
             "stress": SID_STRESS,
             "stream_limit": SID_STREAM_LIMIT,
+            "flow_timeout": SID_FLOW_TIMEOUT,
+            "dns_state": SID_DNS_STATE,
+            "http_state": SID_HTTP_STATE,
+            "to_client": SID_TO_CLIENT,
+            "icmp_no_payload": SID_ICMP,
         },
         "payloads": payloads,
         "cases": cases,

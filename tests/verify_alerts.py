@@ -33,7 +33,21 @@ It asserts, per 01-需求说明.md §16.2-16.4 and 02-功能规划.md 附 E:
     alerts on (one stream inspection per flow), not a fabricated duplicate;
   * capped stream evidence sets payload_truncated=true and stores exactly the
     configured number of bytes from the stream base;
+  * flow-timeout and to_client alerts are raised on Suricata's pseudo packet
+    (pkt_src contains "stream (flow timeout)", pcap_cnt=0) and carry the
+    reassembled stream (gaps rendered as "[N bytes missing]");
+  * app-layer STATE_MATCH alerts keep the app-layer proof: DNS uses
+    payload_source=packet with app_proto=dns, HTTP uses payload_source=stream
+    with app_proto=http;
+  * non TCP/UDP (ICMP) matches are payload_source=none / no_payload with no
+    object even when the ICMP packet carries bytes;
   * spool contains no unexpected files and no temporary payload files.
+
+Known runtime gap: direction="unknown" requires an alert on a packet with no
+flow.  Suricata creates a flow for every IP packet, and ARP has no alert rule
+protocol, so no deterministic pcap can produce it.  ci.sh statically asserts
+that the plugin's no-flow branch writes "unknown" (never a default
+to_client); the runtime branch is recorded as uncovered, not silently skipped.
 """
 
 from __future__ import annotations
@@ -65,13 +79,12 @@ TOP_REQUIRED = [
     "timestamp",
     "event_type",
     "src_ip",
-    "src_port",
     "dest_ip",
-    "dest_port",
     "proto",
     "flow_id",
     "direction",
     "pcap_cnt",
+    "pkt_src",
     "schema_version",
     "event_id",
     "payload_source",
@@ -90,6 +103,7 @@ ALERT_REQUIRED = [
 ]
 PAYLOAD_SOURCES = {"packet", "stream", "none"}
 STREAM_DIRECTIONS = {"to_server", "to_client", "unknown"}
+ALLOWED_PROTOS = {"TCP", "UDP", "ICMP"}
 
 
 def fail(message: str) -> "NoReturn":
@@ -164,11 +178,28 @@ def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
             fail(f"{ctx}: {key} is not an IP address: {value!r}")
         if not any(address in network for network in TEST_NET):
             fail(f"{ctx}: {key} is not TEST-NET traffic: {value}")
-    for key in ("src_port", "dest_port"):
-        if not is_int(item[key]) or not (0 <= item[key] <= 65535):
-            fail(f"{ctx}: {key} must be an integer port")
-    if item["proto"] not in {"TCP", "UDP"}:
-        fail(f"{ctx}: proto must be TCP or UDP, got {item['proto']!r}")
+    proto = item["proto"]
+    if proto not in ALLOWED_PROTOS:
+        fail(f"{ctx}: proto must be TCP/UDP/ICMP, got {proto!r}")
+    if proto in {"TCP", "UDP"}:
+        for key in ("src_port", "dest_port"):
+            if key not in item:
+                fail(f"{ctx}: {proto} alert is missing required field '{key}'")
+            if not is_int(item[key]) or not (0 <= item[key] <= 65535):
+                fail(f"{ctx}: {key} must be an integer port")
+    else:
+        # EVE only emits src_port/dest_port for port-based protocols.  A
+        # non-TCP/UDP alert that starts carrying ports is a schema regression.
+        for key in ("src_port", "dest_port"):
+            if key in item:
+                fail(f"{ctx}: {proto} alert must not carry '{key}'")
+    pkt_src = item["pkt_src"]
+    if not isinstance(pkt_src, str) or not pkt_src:
+        fail(f"{ctx}: pkt_src must be a non-empty string")
+    if "app_proto" in item:
+        app_proto = item["app_proto"]
+        if not isinstance(app_proto, str) or not app_proto:
+            fail(f"{ctx}: app_proto must be a non-empty string when present")
     if not is_int(item["flow_id"]) or item["flow_id"] < 0:
         fail(f"{ctx}: flow_id must be a non-negative integer")
     if "tx_id" in item and (not is_int(item["tx_id"]) or item["tx_id"] < 0):
@@ -191,6 +222,9 @@ def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
                 f"{ctx}: stream evidence must carry stream_direction "
                 f"(to_server/to_client/unknown), got {item.get('stream_direction')!r}"
             )
+        stream_offset = item.get("stream_offset")
+        if not is_int(stream_offset) or stream_offset < 0:
+            fail(f"{ctx}: stream evidence must carry a non-negative integer stream_offset")
     else:
         if "stream_direction" in item:
             fail(f"{ctx}: stream_direction is only valid for payload_source=stream")
@@ -416,8 +450,8 @@ def main(argv: list[str]) -> int:
         return (
             item["alert"]["signature_id"],
             item.get("payload_id"),
-            item["src_port"],
-            item["dest_port"],
+            item.get("src_port"),
+            item.get("dest_port"),
             item["proto"],
             item["payload_source"],
             bool(item.get("payload_truncated", False)),
@@ -471,7 +505,64 @@ def main(argv: list[str]) -> int:
     def expected_bytes(name: str) -> bytes:
         return base64.b64decode(payload_meta[name]["b64"])
 
+    def assert_flow_timeout_pseudo(item: dict, ctx: str) -> None:
+        """An alert raised on Suricata's flow-timeout pseudo packet.
+
+        Suricata marks those packets with pkt_src "stream (flow timeout)"
+        (PKT_SRC_FFR; decode.c PktSrcToString) and they are not part of the
+        capture, so pcap_cnt is 0 (the plugin writes it explicitly because
+        CreateEveHeader omits a zero counter).  If an alert lands on the wire
+        packet instead, the flow-timeout evidence path was not exercised and
+        this must fail rather than silently pass.
+        """
+        pkt_src = item.get("pkt_src")
+        if not isinstance(pkt_src, str) or "stream (flow timeout)" not in pkt_src:
+            fail(
+                f"{ctx}: expected a flow-timeout pseudo packet "
+                f"(pkt_src contains 'stream (flow timeout)'), got pkt_src={pkt_src!r} "
+                f"pcap_cnt={item.get('pcap_cnt')!r}"
+            )
+        if item.get("pcap_cnt") != 0:
+            fail(
+                f"{ctx}: flow-timeout pseudo packet must carry pcap_cnt=0, "
+                f"got {item.get('pcap_cnt')!r}"
+            )
+
+    def assert_wire_packet(item: dict, ctx: str) -> None:
+        pkt_src = item.get("pkt_src")
+        if not isinstance(pkt_src, str) or "wire" not in pkt_src:
+            fail(
+                f"{ctx}: expected a captured wire packet (pkt_src 'wire/pcap'), "
+                f"got {pkt_src!r}"
+            )
+        if not is_int(item.get("pcap_cnt")) or item["pcap_cnt"] <= 0:
+            fail(f"{ctx}: wire packet must carry a positive pcap_cnt, got {item.get('pcap_cnt')!r}")
+
+    def assert_stream_evidence(item: dict, direction: str, ctx: str) -> None:
+        if item["payload_source"] != "stream":
+            fail(f"{ctx}: expected payload_source=stream, got {item['payload_source']!r}")
+        if item.get("stream_direction") != direction:
+            fail(
+                f"{ctx}: expected stream_direction={direction}, "
+                f"got {item.get('stream_direction')!r}"
+            )
+        if item.get("payload_truncated") is not False:
+            fail(f"{ctx}: a short/flush-time stream must not be marked truncated")
+
     if args.case == "basic":
+        # Short TCP flows have no ACKed bytes while the data packet is being
+        # inspected (the server ACK arrives after it), so raw detection only
+        # runs when the flow is flushed at pcap end.  Every stream-evidence
+        # alert in this case must therefore come from the flow-timeout pseudo
+        # packet; a wire/packet placement means the pseudo path was not
+        # exercised and must not silently pass.
+        for item in alerts:
+            if item["payload_source"] == "stream":
+                assert_flow_timeout_pseudo(
+                    item,
+                    f"basic sid {item['alert']['signature_id']}",
+                )
+
         # UDP is a packet-level hit: current datagram payload, marked packet.
         udp = by_sid.get(sids["udp_hit"], [])
         if len(udp) != 1:
@@ -587,6 +678,7 @@ def main(argv: list[str]) -> int:
             fail("stream: stream_direction must be to_server")
         if item.get("payload_truncated") is not False:
             fail("stream: a small stream must not be marked truncated")
+        assert_flow_timeout_pseudo(item, "stream")
         data = objects[item["payload_id"]]
         seg1 = expected_bytes("stream_seg1")
         seg2 = expected_bytes("stream_seg2")
@@ -614,15 +706,18 @@ def main(argv: list[str]) -> int:
         if objects[jumbo[0]["payload_id"]] != expected_bytes("jumbo"):
             fail("jumbo: packet evidence is not the full 6000-byte datagram payload")
 
-    if args.case == "stress":
+    if args.case in {"stress", "stress_workers"}:
+        label = args.case
         if len(alerts) != 100:
-            fail(f"stress: expected 100 alert lines, got {len(alerts)}")
+            fail(f"{label}: expected 100 alert lines, got {len(alerts)}")
         if any(item["payload_source"] != "packet" for item in alerts):
-            fail("stress: every stress alert must be payload_source=packet")
+            fail(f"{label}: every stress alert must be payload_source=packet")
         if len({item["payload_id"] for item in alerts}) != 100:
-            fail("stress: expected 100 distinct content objects")
+            fail(f"{label}: expected 100 distinct content objects")
+        if len({item["event_id"] for item in alerts}) != 100:
+            fail(f"{label}: expected 100 unique event_id values under concurrent writes")
         if len(objects) != 100:
-            fail(f"stress: expected 100 payload objects, got {len(objects)}")
+            fail(f"{label}: expected 100 payload objects, got {len(objects)}")
 
     if args.case == "stream_limit":
         limit_case = case.get("stream_limit")
@@ -672,6 +767,167 @@ def main(argv: list[str]) -> int:
         if token not in data:
             fail("stream_limit: retained prefix does not contain the hit token")
 
+    if args.case == "flow_timeout":
+        meta = case.get("flow_timeout")
+        if not isinstance(meta, dict):
+            fail("flow_timeout: manifest is missing the flow-timeout metadata")
+        items = by_sid.get(sids["flow_timeout"], [])
+        if len(items) != 1:
+            fail(f"flow_timeout: expected 1 alert, got {len(items)}")
+        item = items[0]
+        assert_flow_timeout_pseudo(item, "flow_timeout")
+        if item.get("direction") != "to_server":
+            fail(f"flow_timeout: direction must be to_server, got {item.get('direction')!r}")
+        assert_stream_evidence(item, "to_server", "flow_timeout")
+        data = objects[item["payload_id"]]
+        if data != expected_bytes(meta["evidence"]):
+            fail(
+                "flow_timeout: evidence is not seg1 + gap marker + reassembled tail; "
+                f"got {len(data)} bytes"
+            )
+        if data != expected_bytes(meta["seg1"]) + (
+            f"[{meta['gap_bytes']} bytes missing]".encode("ascii")
+        ) + expected_bytes(meta["seg2"]):
+            fail("flow_timeout: evidence does not use the explicit gap-marker form")
+        token = meta["token"].encode("ascii")
+        if token not in data:
+            fail("flow_timeout: evidence does not contain the post-gap hit token")
+        if token in expected_bytes(meta["seg1"]):
+            fail("flow_timeout: fixture is invalid; token must not be in the pre-gap segment")
+        if len(data) >= 2560:
+            fail(
+                "flow_timeout: fixture must stay below the 2560-byte chunk size to "
+                "exercise the flow-flush path"
+            )
+
+    if args.case == "app_state":
+        meta = case.get("app_state")
+        if not isinstance(meta, dict):
+            fail("app_state: manifest is missing the app-layer metadata")
+
+        # UDP DNS app-layer rule: detected on the wire packet, evidence is the
+        # current DNS payload (payload_source=packet).
+        dns_items = by_sid.get(sids["dns_state"], [])
+        if len(dns_items) != 1:
+            fail(f"app_state: expected 1 DNS alert, got {len(dns_items)}")
+        dns_item = dns_items[0]
+        if dns_item["proto"] != "UDP":
+            fail(f"app_state: DNS alert proto must be UDP, got {dns_item['proto']!r}")
+        if dns_item["payload_source"] != "packet":
+            fail("app_state: DNS app-layer alert must use payload_source=packet")
+        if dns_item.get("app_proto") != "dns":
+            fail(
+                "app_state: DNS alert must report app_proto=dns (proves the "
+                f"app-layer state match), got {dns_item.get('app_proto')!r}"
+            )
+        if "stream_direction" in dns_item:
+            fail("app_state: packet evidence must not carry stream_direction")
+        assert_wire_packet(dns_item, "app_state DNS")
+        dns_bytes = objects[dns_item["payload_id"]]
+        if dns_bytes != expected_bytes("dns_state"):
+            fail("app_state: DNS evidence is not the DNS query payload")
+        if meta["dns_token"].encode("ascii") not in dns_bytes:
+            fail("app_state: DNS evidence does not contain the dns.query token")
+
+        # TCP HTTP app-layer rule: the request is parsed when the flow is
+        # flushed, so STATE_MATCH runs on the to_server pseudo packet and the
+        # evidence is the reassembled client stream.
+        http_items = by_sid.get(sids["http_state"], [])
+        if len(http_items) != 1:
+            fail(f"app_state: expected 1 HTTP alert, got {len(http_items)}")
+        http_item = http_items[0]
+        if http_item["proto"] != "TCP":
+            fail(f"app_state: HTTP alert proto must be TCP, got {http_item['proto']!r}")
+        if http_item.get("direction") != "to_server":
+            fail(
+                f"app_state: HTTP request direction must be to_server, "
+                f"got {http_item.get('direction')!r}"
+            )
+        if http_item.get("app_proto") != "http":
+            fail(
+                "app_state: HTTP alert must report app_proto=http (proves the "
+                f"app-layer state match), got {http_item.get('app_proto')!r}"
+            )
+        assert_flow_timeout_pseudo(http_item, "app_state HTTP")
+        assert_stream_evidence(http_item, "to_server", "app_state HTTP")
+        http_bytes = objects[http_item["payload_id"]]
+        if http_bytes != expected_bytes("http_state"):
+            fail("app_state: HTTP evidence is not the reassembled request stream")
+        if meta["http_token"].encode("ascii") not in http_bytes:
+            fail("app_state: HTTP evidence does not contain the http.uri token")
+        if meta["http_method"].encode("ascii") not in http_bytes:
+            fail("app_state: HTTP evidence does not contain the http.method token")
+
+    if args.case == "to_client":
+        items = by_sid.get(sids["to_client"], [])
+        if len(items) != 1:
+            fail(f"to_client: expected 1 alert, got {len(items)}")
+        item = items[0]
+        if item.get("direction") != "to_client":
+            fail(f"to_client: direction must be to_client, got {item.get('direction')!r}")
+        if item.get("src_port") != 10014 or item.get("dest_port") != 40014:
+            fail(
+                "to_client: alert tuple must be server:10014 -> client:40014, "
+                f"got {item.get('src_port')}->{item.get('dest_port')}"
+            )
+        assert_flow_timeout_pseudo(item, "to_client")
+        assert_stream_evidence(item, "to_client", "to_client")
+        data = objects[item["payload_id"]]
+        if data != expected_bytes("to_client_response"):
+            fail("to_client: evidence is not the reassembled server response stream")
+        if b"TO_CLIENT_TOKEN" not in data:
+            fail("to_client: evidence does not contain the to_client hit token")
+
+    if args.case == "icmp_no_payload":
+        meta = case.get("icmp")
+        if not isinstance(meta, dict):
+            fail("icmp_no_payload: manifest is missing the ICMP metadata")
+        items = by_sid.get(sids["icmp_no_payload"], [])
+        if len(items) != 2:
+            fail(f"icmp_no_payload: expected 2 alerts, got {len(items)}")
+        for item in items:
+            if item["proto"] != "ICMP":
+                fail(f"icmp_no_payload: proto must be ICMP, got {item['proto']!r}")
+            if item["payload_source"] != "none":
+                fail(
+                    "icmp_no_payload: non TCP/UDP match must be payload_source=none, "
+                    f"got {item['payload_source']!r}"
+                )
+            if item["payload_size"] != 0:
+                fail(
+                    f"icmp_no_payload: payload_size must be 0, got {item['payload_size']}"
+                )
+            if item["upload_status"] != "no_payload":
+                fail(
+                    "icmp_no_payload: upload_status must be no_payload, "
+                    f"got {item['upload_status']!r}"
+                )
+            if item.get("direction") != "to_server":
+                fail(
+                    f"icmp_no_payload: direction must be to_server, "
+                    f"got {item.get('direction')!r}"
+                )
+            for key in (
+                "src_port",
+                "dest_port",
+                "payload_id",
+                "payload_sha256",
+                "minio_bucket",
+                "minio_key",
+                "payload_minio_path",
+                "stream_direction",
+            ):
+                if key in item:
+                    fail(f"icmp_no_payload: ICMP alert must omit '{key}'")
+            assert_wire_packet(item, "icmp_no_payload")
+        if objects:
+            fail(
+                "icmp_no_payload: ICMP payload bytes must never be stored; "
+                f"found objects {sorted(objects)}"
+            )
+        if meta.get("matched_payload_bytes", 0) <= 0:
+            fail("icmp_no_payload: fixture must include an ICMP packet with payload bytes")
+
     strict = []
     for item in alerts:
         strict.append(
@@ -684,8 +940,10 @@ def main(argv: list[str]) -> int:
                 "payload_truncated": bool(item.get("payload_truncated", False)),
                 "stream_direction": item.get("stream_direction"),
                 "upload_status": item["upload_status"],
-                "src": f"{item['src_ip']}:{item['src_port']}",
-                "dst": f"{item['dest_ip']}:{item['dest_port']}",
+                "pkt_src": item.get("pkt_src"),
+                "pcap_cnt": item.get("pcap_cnt"),
+                "src": f"{item['src_ip']}:{item.get('src_port')}",
+                "dst": f"{item['dest_ip']}:{item.get('dest_port')}",
                 "proto": item["proto"],
             }
         )

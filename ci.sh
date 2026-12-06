@@ -31,12 +31,19 @@
 #         A control-plane $SPOOL_DIR/.plugin-ready marker is allowed (it is not
 #         an alert source; it proves plugin initialization).
 #       - evidence source per alert: payload_source=packet (current packet
-#         application payload), payload_source=stream (reassembled to-server
-#         stream evidence from the stream base, with stream_direction and
+#         application payload), payload_source=stream (reassembled stream
+#         evidence from the stream base, with stream_direction and
 #         payload_truncated), or payload_source=none (both empty, no object).
-#         The stream cap is configurable through EVIDENCE_STREAM_MAX_BYTES; the
-#         stream_limit case below runs only when the plugin source references
-#         that env name, otherwise the gap is reported explicitly.
+#         The stream cap is configured through EVIDENCE_STREAM_MAX_BYTES and is
+#         an unconditional gate: if the setting is ignored or truncation stops
+#         working, the stream_limit case fails instead of reporting UNCOVERED.
+#       - flow-timeout/state evidence: flow_timeout.pcap proves the alert is
+#         raised on the pseudo packet (pkt_src "stream (flow timeout)",
+#         pcap_cnt=0) with seg1 + "[N bytes missing]" + seg2 evidence;
+#         app_state.pcap proves app-layer STATE_MATCH for DNS (packet evidence)
+#         and HTTP (stream evidence); to_client.pcap proves stream_direction
+#         to_client; icmp_no_payload.pcap proves non TCP/UDP hits stay
+#         no_payload with no object.
 #       - object index from S3_BUCKET/S3_PREFIX (NSMBIT_MINIO_BUCKET/
 #         NSMBIT_MINIO_PREFIX accepted as aliases); key = <prefix><sha256>.
 #       - plugin is the only alert writer; no EVE/fast/stats/http/dns/tls/flow/
@@ -356,7 +363,7 @@ printf 'unwritable-state exit code: %s\n' "$state_ro_rc"
 section "Generate deterministic TEST-NET fixtures (pcaps, rules, manifest)"
 python3 tests/fixtures/make_fixtures.py "$FIXTURES"
 [ -s "$MANIFEST" ] || fail "fixture manifest is missing"
-for pcap in basic stream stream_limit jumbo stress negative; do
+for pcap in basic stream stream_limit flow_timeout app_state to_client icmp_no_payload jumbo stress stress_workers negative; do
     [ -s "$FIXTURES/$pcap.pcap" ] || fail "fixture pcap is missing: $pcap.pcap"
 done
 [ -s "$FIXTURES/rules.rules" ] || fail "fixture rules are missing"
@@ -385,13 +392,37 @@ assert_file_contains "$OUT/configcheck/output.log" "successfully loaded" \
 run_engine_case() {
     local case_name="$1"
     shift
-    local extra_args=("$@")
+    local pcap_name="${case_name}.pcap"
+    local docker_args=()
+    local suricata_args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --pcap)
+                [ -n "${2:-}" ] || fail "run_engine_case ${case_name}: --pcap needs a value"
+                pcap_name="$2"
+                shift 2
+                ;;
+            --docker-env)
+                [ -n "${2:-}" ] || fail "run_engine_case ${case_name}: --docker-env needs a value"
+                docker_args+=(-e "$2")
+                shift 2
+                ;;
+            --suricata-arg)
+                [ -n "${2:-}" ] || fail "run_engine_case ${case_name}: --suricata-arg needs a value"
+                suricata_args+=("$2")
+                shift 2
+                ;;
+            *)
+                fail "run_engine_case ${case_name}: unknown argument '$1'"
+                ;;
+        esac
+    done
     local dir="$OUT/engine-$case_name"
     rm -rf "$dir"
     mkdir -p "$dir/spool" "$dir/logs"
     chmod -R 0777 "$dir"
 
-    section "Run engine pcap case: $case_name"
+    section "Run engine pcap case: $case_name (${pcap_name})"
     add_container "${CONTAINER_PREFIX}-engine-${case_name}"
     local rc=0
     if timeout 600 docker run --rm --network none \
@@ -402,10 +433,11 @@ run_engine_case() {
         -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
         -e S3_BUCKET="$BUCKET" -e NSMBIT_MINIO_BUCKET="$BUCKET" \
         -e S3_PREFIX="$PREFIX" -e NSMBIT_MINIO_PREFIX="$PREFIX" \
-        "${extra_args[@]}" \
-        "$ENGINE_IMAGE" -r "/fixtures/${case_name}.pcap" \
+        "${docker_args[@]}" \
+        "$ENGINE_IMAGE" -r "/fixtures/${pcap_name}" \
         -S /fixtures/rules.rules \
         -l /var/log/suricata \
+        "${suricata_args[@]}" \
         >"$dir/stdout.log" 2>"$dir/stderr.log"; then
         :
     else
@@ -430,40 +462,84 @@ run_engine_case() {
         --prefix "$PREFIX"
 }
 
+# Runtime direction="unknown" gap: Suricata creates a flow for every IP packet
+# and ARP has no alert rule protocol, so no deterministic pcap can produce an
+# alert on a packet with p->flow == NULL.  Assert the contract statically (the
+# no-flow branch must write "unknown", never a default to_client) and record
+# the runtime gap explicitly instead of pretending it is covered.
+section "Static contract: no-flow alerts must report direction=unknown"
+grep -Fq 'JbSetStringOrDie(js, "direction", "unknown")' src/plugin/nsmbit_alert_logger.c \
+    || fail "plugin no-flow alert branch no longer writes direction=unknown"
+grep -Fq 'JbSetUintOrDie(js, "flow_id", 0)' src/plugin/nsmbit_alert_logger.c \
+    || fail "plugin no-flow alert branch no longer writes flow_id=0"
+cat >"$OUT/coverage-gaps.txt" <<'EOF'
+Runtime coverage gap 1: direction=unknown
+  Requirement: an alert on a packet with no flow must report direction=unknown
+  (not a default to_client).
+  Why uncovered: Suricata creates a flow for every IP packet and ARP has no
+  alert rule protocol, so no deterministic pcap can produce p->flow == NULL.
+  What is covered: ci.sh statically asserts the plugin no-flow branch writes
+  direction=unknown and flow_id=0.  Any runtime regression in that branch is
+  not observable by this suite and must be flagged by review before acceptance.
+
+Runtime coverage gap 2: app-layer STATE_MATCH parsed on a wire ACK packet
+  Requirement: a TCP app-layer alert must still store the stream the rule
+  inspected (to_server for a request), with payload_source=stream.
+  What is covered: app_state.pcap raises a STATE_MATCH HTTP request on the
+  flow-timeout pseudo packet, where the packet direction and the inspected
+  stream match.  DNS STATE_MATCH is covered on the UDP wire packet.
+  What is NOT covered: in IDS mode an HTTP request can be parsed while a
+  server ACK (to_client packet) advances the client stream.  The plugin picks
+  evidence by the alert packet's flowflags, so that path would select the
+  server stream instead of the inspected client stream (wrong direction; often
+  no_payload, or response bytes).  No deterministic fixture in this suite
+  proves that path; it needs a product/developer decision (either the plugin
+  must use the inspected stream direction, or the limitation must be
+  accepted).  This is reported, not silently skipped.
+
+Not an engine-CI responsibility: deployment retention (bucket lifecycle/WORM,
+disk quotas, state rotation) and 1G throughput.  The workflow never prunes
+spool/state/MinIO objects; operators own retention.
+EOF
+printf 'recorded runtime coverage gaps (direction=unknown, ACK-parsed state match)\n'
+
 run_engine_case basic
 run_engine_case stream
-# Stream-evidence cap: only runnable when the plugin actually exposes the
-# EVIDENCE_STREAM_MAX_BYTES setting.  The fixture and verifier are always
-# generated; when the setting is absent this is an explicit coverage gap, not a
-# silent pass, and must be closed before SUR-1 acceptance.
+# Stream-evidence cap is a required, unconditional gate.  If the plugin stops
+# honoring EVIDENCE_STREAM_MAX_BYTES (or stops truncating), this case stores
+# the full 1024-byte stream and verify_alerts.py fails; there is no
+# "UNCOVERED then green" branch.
 STREAM_LIMIT_BYTES="$(python3 -c \
     'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["cases"]["stream_limit"]["stream_limit"]["limit"])' \
     "$MANIFEST")"
 [ -n "$STREAM_LIMIT_BYTES" ] || fail "stream_limit cap is missing from the fixture manifest"
-if grep -Rqs 'EVIDENCE_STREAM_MAX_BYTES' src/plugin; then
-    run_engine_case stream_limit -e "EVIDENCE_STREAM_MAX_BYTES=${STREAM_LIMIT_BYTES}"
-else
-    section "UNCOVERED: stream evidence cap (EVIDENCE_STREAM_MAX_BYTES)"
-    printf '%s\n' \
-        "The plugin source does not reference EVIDENCE_STREAM_MAX_BYTES." \
-        "stream_limit.pcap (1024-byte to-server stream, token at offset 100) and" \
-        "its manifest prefix expectation are generated, but truncation is NOT" \
-        "executed. This is an explicit uncovered point, not a pass: stream" \
-        "evidence truncation and payload_truncated=true remain unverified."
-    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-        printf '%s\n' \
-            '### UNCOVERED: stream evidence cap' \
-            '' \
-            'The plugin source does not reference `EVIDENCE_STREAM_MAX_BYTES`.' \
-            'The `stream_limit.pcap` fixture and its prefix expectation were generated,' \
-            'but stream-evidence truncation / `payload_truncated=true` was **not** executed.' \
-            'This is a coverage gap and must be closed before SUR-1 acceptance.' \
-            >>"$GITHUB_STEP_SUMMARY"
-    fi
-fi
+run_engine_case stream_limit --docker-env "EVIDENCE_STREAM_MAX_BYTES=${STREAM_LIMIT_BYTES}"
+# P1 #5: flow-timeout pseudo packet (ACKed short flow with a permanent gap) and
+# app-layer STATE_MATCH (DNS packet evidence, HTTP stream evidence).
+run_engine_case flow_timeout
+run_engine_case app_state
+# P1 #6: to_client direction must use the server stream and report to_client.
+run_engine_case to_client
+# P1 #9: non TCP/UDP hit must be no_payload with no object, even with bytes.
+# No payload object is written, so there is nothing for the MinIO phase to
+# upload for these event ids; the verifier also asserts the payloads dir stays
+# empty and the alert omits every object index field.
+run_engine_case icmp_no_payload
 run_engine_case jumbo
 run_engine_case stress
+# P2 #10: force more than one FlowWorker thread so alerts are written
+# concurrently and the plugin's mutex-protected JSONL/fsync path is exercised.
+run_engine_case stress_workers \
+    --suricata-arg --runmode --suricata-arg autofp \
+    --suricata-arg --set --suricata-arg threading.detect-thread-ratio=2
 run_engine_case negative
+
+# Deployment-side retention is a prerequisite, not something this CI performs:
+# spool files, upload_state.jsonl and MinIO objects are never pruned here.
+# Operators own retention (bucket lifecycle/WORM, disk quotas, state rotation)
+# and must confirm it before accepting this engine.  Automatic cleanup would
+# hide missing-payload and replay defects that the fault-injection cases below
+# intentionally preserve.
 
 BASIC_SPOOL="$OUT/engine-basic/spool"
 BASIC_ALERTS="$BASIC_SPOOL/alerts.jsonl"
