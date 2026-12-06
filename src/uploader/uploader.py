@@ -32,10 +32,23 @@ Failure behaviour:
     FAILURES_MAX_BYTES with rotation keeping the last
     FAILURES_ROTATED_FILES distinct rotated files (one increasing suffix per
     rotation, so history is never overwritten).
+  * Queue bounds: pending payload jobs, queued alert events and the verified
+    payload cache are bounded by UPLOAD_MAX_PENDING_JOBS,
+    UPLOAD_MAX_QUEUED_EVENTS and UPLOAD_VERIFIED_BUFFER.  When adding a new
+    alert would exceed either queue bound, scanning stops at that line and the
+    in-memory scanner offset is kept there, so backpressure never loses the
+    alert or grows memory with the backlog.  Pending jobs are retried in a fair
+    rotation with per-job exponential backoff; one payload that keeps failing
+    transiently cannot starve the other jobs.
   * remote content verification: uploaded requires HEAD success with a
     sha256 metadata equal to the local payload digest. A missing or
     mismatched sha256 is re-GET-computed and compared before marking uploaded;
     only on a real content match does uploaded proceed.
+  * A missing bucket (NoSuchBucket) is treated as transient so the uploader
+    recovers automatically when MinIO finishes starting and the bucket is
+    created.  A permanently wrong bucket name therefore retries until
+    UPLOAD_MAX_ATTEMPTS (0 = forever); this is the deliberate trade-off that
+    makes "MinIO comes back, evidence catches up" true without operator action.
 
 Environment:
   S3_ENDPOINT              required, e.g. http://minio:9000
@@ -57,6 +70,9 @@ Environment:
   UPLOAD_MAX_BACKOFF       default 60 (seconds)
   UPLOAD_STATE_BUFFER      default 1000 (in-memory state index bound)
   UPLOAD_STATE_SCAN_WINDOW default 1048576 (in-memory index scan bound)
+  UPLOAD_MAX_PENDING_JOBS  default 1000 (distinct pending payload jobs)
+  UPLOAD_MAX_QUEUED_EVENTS default 10000 (alert events held across all jobs)
+  UPLOAD_VERIFIED_BUFFER   default 1000 (verified remote payload ids cached)
   FAILURES_MAX_BYTES       default 10485760 (failures.log bounded size)
   FAILURES_ROTATED_FILES   default 5 (rotated failures.log files retained)
   LOG_LEVEL                default INFO
@@ -73,7 +89,7 @@ import re
 import signal
 import sys
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Optional
@@ -245,6 +261,11 @@ class Config:
     state_scan_window: int
     failures_max_bytes: int
     failures_rotated_files: int
+    # Queue bounds.  Defaults keep Config constructible from tests/embedders
+    # that only pass the original fields.
+    max_pending_jobs: int = 1000
+    max_queued_events: int = 10000
+    verified_buffer: int = 1000
 
     @property
     def payload_dir(self) -> str:
@@ -316,6 +337,18 @@ class Config:
         if failures_rotated <= 0:
             raise ConfigError("FAILURES_ROTATED_FILES must be positive")
 
+        # Queue bounds.  These cap what the run loop may hold in memory; they
+        # are not disk retention settings.
+        max_pending_jobs = _env_int("UPLOAD_MAX_PENDING_JOBS", 1000)
+        if max_pending_jobs <= 0:
+            raise ConfigError("UPLOAD_MAX_PENDING_JOBS must be positive")
+        max_queued_events = _env_int("UPLOAD_MAX_QUEUED_EVENTS", 10000)
+        if max_queued_events <= 0:
+            raise ConfigError("UPLOAD_MAX_QUEUED_EVENTS must be positive")
+        verified_buffer = _env_int("UPLOAD_VERIFIED_BUFFER", 1000)
+        if verified_buffer <= 0:
+            raise ConfigError("UPLOAD_VERIFIED_BUFFER must be positive")
+
         check_remote = _env_bool("CHECK_REMOTE", True)
         delete_after_upload = _env_bool("DELETE_AFTER_UPLOAD", False)
         # Combination check: with remote checks disabled and local objects
@@ -350,6 +383,9 @@ class Config:
             state_scan_window=state_scan_window,
             failures_max_bytes=failures_max_bytes,
             failures_rotated_files=failures_rotated,
+            max_pending_jobs=max_pending_jobs,
+            max_queued_events=max_queued_events,
+            verified_buffer=verified_buffer,
         )
 
 
@@ -709,14 +745,22 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 class AlertScanner:
-    """Incremental reader for the append-only alerts.jsonl file."""
+    """Incremental reader for the append-only alerts.jsonl file.
+
+    ``scan()`` yields ``(line, end_offset)`` and does *not* advance the
+    committed offset itself.  The caller calls ``commit(end_offset)`` only
+    after it has accepted the line (queued it, recorded it, or determined it
+    needs no work).  If the caller stops on memory backpressure without
+    committing, the next ``scan()`` starts at the same unconsumed line, so
+    backpressure never loses an alert or skips it silently.
+    """
 
     def __init__(self, path: str) -> None:
         self.path = path
         self.offset = 0
         self.inode: Optional[int] = None
 
-    def scan(self) -> Iterable[bytes]:
+    def scan(self) -> Iterable[tuple[bytes, int]]:
         try:
             stat = os.stat(self.path)
         except FileNotFoundError:
@@ -739,8 +783,12 @@ class AlertScanner:
                     # fsyncs them.  A line without '\n' is still being
                     # written; do not advance past it.
                     break
-                self.offset = fh.tell()
-                yield line
+                yield line, fh.tell()
+
+    def commit(self, end_offset: int) -> None:
+        """Advance the committed offset past an accepted line."""
+        if end_offset > self.offset:
+            self.offset = end_offset
 
 
 @dataclass(frozen=True)
@@ -761,6 +809,39 @@ class UploadJob:
     events: list[AlertRecord] = field(default_factory=list)
     attempts: int = 0
     auth_reported: bool = False
+    # Monotonic time before which this job must not be retried.  Set after a
+    # transient/auth failure so the fair scheduler can skip it without
+    # blocking other jobs.
+    next_attempt: float = 0.0
+
+
+class BoundedSet:
+    """Insertion-ordered membership set with a hard upper bound.
+
+    Used for the per-process "remote payload already verified" cache so a
+    long run cannot grow memory with every uploaded payload id.  Eviction is
+    oldest-first; a later alert whose payload id was evicted is re-verified
+    against remote HEAD (idempotent, content-addressed) instead of being
+    trusted from an unbounded cache.
+    """
+
+    def __init__(self, maxlen: int) -> None:
+        self.maxlen = maxlen
+        self._items: "OrderedDict[str, None]" = OrderedDict()
+
+    def add(self, item: str) -> None:
+        if item in self._items:
+            self._items.move_to_end(item)
+            return
+        self._items[item] = None
+        while len(self._items) > self.maxlen:
+            self._items.popitem(last=False)
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 def _client_error_code(exc: ClientError) -> str:
@@ -778,7 +859,13 @@ def _classify_client_error(exc: ClientError) -> Exception:
     if code in AUTH_CODES or status in (401, 403):
         return AuthError(f"{code or 'HTTP ' + str(status)}")
     if code == "NoSuchBucket":
-        return PermanentError("NoSuchBucket")
+        # A bucket can legitimately be absent while MinIO is starting or the
+        # bucket is created just after the uploader.  Treat it as recoverable
+        # so evidence catches up once the bucket exists.  A genuinely wrong
+        # bucket name keeps retrying (or ends in failed when
+        # UPLOAD_MAX_ATTEMPTS is set); that trade-off is documented in the
+        # README.
+        return TransientError(f"{code or 'HTTP ' + str(status)}")
     if code in TRANSIENT_CODES or status >= 500 or status == 429 or status == 0:
         return TransientError(f"{code or 'HTTP ' + str(status)}")
     return TransientError(f"{code or 'HTTP ' + str(status)}")
@@ -968,7 +1055,7 @@ def _sleep(seconds: float) -> bool:
 
 
 def _process_job(cfg: Config, client: object, state: StateStore, failures: FailureLog,
-                 job: UploadJob, verified: set[str]) -> bool:
+                 job: UploadJob, verified: "BoundedSet") -> bool:
     """Process one payload job.
 
     Returns True when the job must be dropped (uploaded or permanent failure),
@@ -1121,6 +1208,177 @@ def _prepare_state_dir(path: str) -> None:
         raise ConfigError(f"STATE_DIR is not writable: {path}")
 
 
+def _queue_alert(cfg: Config, pending: "OrderedDict[str, UploadJob]",
+                 queued_events: set[str], alert: AlertRecord) -> bool:
+    """Queue one alert without exceeding the configured memory bounds.
+
+    Returns False when accepting the alert would exceed
+    UPLOAD_MAX_PENDING_JOBS (for a new payload) or UPLOAD_MAX_QUEUED_EVENTS
+    (total events).  The caller then stops scanning and leaves the scanner
+    offset on the unaccepted line so it is retried later, not lost.
+    """
+    job = pending.get(alert.payload_id)
+    if len(queued_events) >= cfg.max_queued_events:
+        return False
+    if job is None:
+        if len(pending) >= cfg.max_pending_jobs:
+            return False
+        job = UploadJob(alert.payload_id, alert.payload_size, alert.payload_id)
+        pending[alert.payload_id] = job
+    job.events.append(alert)
+    queued_events.add(alert.event_id)
+    return True
+
+
+def _record_size_conflict(cfg: Config, state: StateStore, failures: FailureLog,
+                          alert: AlertRecord) -> None:
+    """Record one alert whose payload_size disagrees with the queued job."""
+    error = "conflicting payload_size for the same payload_id"
+    failures.record(alert.event_id, alert.payload_id, "failed", error)
+    state.record(alert.event_id, alert.payload_id, "failed", alert.payload_size,
+                 alert.payload_id, 0, error)
+
+
+def _consume_known_uploaded(cfg: Config, client: object, state: StateStore,
+                            failures: FailureLog, alert: AlertRecord, verified: BoundedSet,
+                            pending: "OrderedDict[str, UploadJob]",
+                            queued_events: set[str]) -> bool:
+    """Handle an alert whose payload is already known/verified uploaded.
+
+    Records ``uploaded`` immediately when the durable state row or the bounded
+    verified cache proves it.  With CHECK_REMOTE the payload is re-checked once
+    per process before the first such event is trusted.
+
+    Returns False when a transient remote re-check means the alert must be
+    queued for retry and the bounded queue is full.  The caller then stops
+    scanning without committing the offset, so backpressure retains the line.
+    """
+    payload_id = alert.payload_id
+    job = pending.get(payload_id)
+    if job is not None and job.payload_size != alert.payload_size:
+        _record_size_conflict(cfg, state, failures, alert)
+        return True
+    if cfg.check_remote and payload_id not in verified:
+        try:
+            head = _head(client, cfg, cfg.key_for(payload_id))
+        except PermanentError as exc:
+            error = _sanitize(cfg, exc)
+            failures.record(alert.event_id, payload_id, "failed", error)
+            state.record(alert.event_id, payload_id, "failed", alert.payload_size,
+                         payload_id, 0, error)
+            return True
+        except (TransientError, AuthError):
+            # Cannot verify right now: queue this event so it is retried and
+            # eventually gets an uploaded row.
+            return _queue_alert(cfg, pending, queued_events, alert)
+        if head is None or not _remote_matches(head, alert.payload_size, payload_id):
+            # Durable state says uploaded but remote evidence disagrees (or is
+            # gone): re-upload through the normal job path.
+            return _queue_alert(cfg, pending, queued_events, alert)
+        verified.add(payload_id)
+    state.record(alert.event_id, payload_id, "uploaded", alert.payload_size,
+                 payload_id, 0, None)
+    return True
+
+
+def _scan_alerts(cfg: Config, client: object, state: StateStore, failures: FailureLog,
+                 scanner: AlertScanner, pending: "OrderedDict[str, UploadJob]",
+                 queued_events: set[str], verified: BoundedSet) -> tuple[bool, bool]:
+    """Consume alert lines from the spool up to the memory bounds.
+
+    Returns ``(accepted, blocked)``: ``accepted`` is True when at least one
+    event was queued; ``blocked`` is True when scanning stopped because a queue
+    bound was reached.  The blocked line is not committed, so the next scan
+    starts there.  Already-uploaded, duplicate and unusable lines are consumed
+    immediately and do not consume the bounded queues.
+    """
+    accepted = False
+    for raw, end_offset in scanner.scan():
+        if _stop:
+            break
+        try:
+            alert = _parse_alert(cfg, raw)
+        except PermanentError as exc:
+            error = _sanitize(cfg, exc)
+            failures.record(None, None, "failed", error)
+            LOG.error("skipping unusable alert line: %s", error)
+            scanner.commit(end_offset)
+            continue
+        if alert is None:
+            scanner.commit(end_offset)
+            continue
+        if alert.event_id in state.uploaded_events or alert.event_id in queued_events:
+            scanner.commit(end_offset)
+            continue
+
+        payload_id = alert.payload_id
+        if payload_id in state.uploaded_payloads or payload_id in verified:
+            if not _consume_known_uploaded(cfg, client, state, failures, alert, verified,
+                                           pending, queued_events):
+                return accepted, True
+            scanner.commit(end_offset)
+            continue
+
+        job = pending.get(payload_id)
+        if job is not None and job.payload_size != alert.payload_size:
+            _record_size_conflict(cfg, state, failures, alert)
+            scanner.commit(end_offset)
+            continue
+
+        if not _queue_alert(cfg, pending, queued_events, alert):
+            # Backpressure: keep the offset on this line, do not consume it.
+            return accepted, True
+        scanner.commit(end_offset)
+        accepted = True
+    return accepted, False
+
+
+def _process_pending_job(cfg: Config, client: object, state: StateStore,
+                         failures: FailureLog, pending: "OrderedDict[str, UploadJob]",
+                         queued_events: set[str], verified: BoundedSet,
+                         payload_id: str) -> None:
+    """Process one pending job; remove it on success/permanent failure.
+
+    On a retryable failure the job stays in the pending set, its per-job
+    ``next_attempt`` is pushed out by its own exponential backoff and it is
+    moved to the back of the rotation, so a payload that keeps failing cannot
+    starve the other jobs.
+    """
+    job = pending[payload_id]
+    first_event_id = job.events[0].event_id if job.events else None
+    try:
+        done = _process_job(cfg, client, state, failures, job, verified)
+    except PermanentError as exc:
+        error = _sanitize(cfg, exc)
+        _mark_failed(cfg, state, failures, job, error, permanent=True)
+        done = True
+    except AuthError as exc:
+        error = _sanitize(cfg, exc)
+        if not job.auth_reported:
+            _mark_failed(cfg, state, failures, job, error, permanent=False)
+            job.auth_reported = True
+        else:
+            failures.record(first_event_id, payload_id, "retry", error)
+        done = False
+    except TransientError as exc:
+        error = _sanitize(cfg, exc)
+        failures.record(first_event_id, payload_id, "retry", error)
+        if cfg.upload_max_attempts and job.attempts >= cfg.upload_max_attempts:
+            _mark_failed(cfg, state, failures, job, error, permanent=False)
+            done = True
+        else:
+            done = False
+
+    if done:
+        for event in job.events:
+            queued_events.discard(event.event_id)
+        pending.pop(payload_id, None)
+        return
+
+    job.next_attempt = time.monotonic() + _backoff(cfg, job.attempts)
+    pending.move_to_end(payload_id)
+
+
 def run(cfg: Config) -> int:
     _prepare_state_dir(cfg.state_dir)
     lock_fd: Optional[int] = None
@@ -1142,120 +1400,45 @@ def run(cfg: Config) -> int:
              _safe_endpoint(cfg.s3_endpoint), cfg.s3_bucket, cfg.s3_prefix, cfg.spool_dir,
              cfg.state_dir, cfg.check_remote)
 
-    pending: dict[str, UploadJob] = {}
+    pending: "OrderedDict[str, UploadJob]" = OrderedDict()
     queued_events: set[str] = set()
-    verified: set[str] = set()
+    verified = BoundedSet(cfg.verified_buffer)
 
     try:
         while not _stop:
-            did_work = False
-            for raw in scanner.scan():
+            did_work, blocked = _scan_alerts(cfg, client, state, failures, scanner, pending,
+                                             queued_events, verified)
+
+            if _stop:
+                break
+
+            # Fair rotation: every due job gets one attempt per sweep.  A job
+            # that fails transiently is moved to the back and skipped until
+            # its own backoff deadline, so it cannot block the others.
+            now = time.monotonic()
+            for payload_id in list(pending.keys()):
                 if _stop:
                     break
-                try:
-                    alert = _parse_alert(cfg, raw)
-                except PermanentError as exc:
-                    error = _sanitize(cfg, exc)
-                    failures.record(None, None, "failed", error)
-                    LOG.error("skipping unusable alert line: %s", error)
-                    continue
-                if alert is None or alert.event_id in state.uploaded_events:
-                    continue
-                if alert.event_id in queued_events:
-                    continue
-
-                payload_id = alert.payload_id
-                if payload_id in state.uploaded_payloads:
-                    # The object was uploaded before.  Trust the durable state
-                    # row; with CHECK_REMOTE also refresh HEAD evidence once per
-                    # process before advancing this event.
-                    if cfg.check_remote and payload_id not in verified:
-                        try:
-                            head = _head(client, cfg, cfg.key_for(payload_id))
-                        except PermanentError as exc:
-                            error = _sanitize(cfg, exc)
-                            failures.record(alert.event_id, payload_id, "failed", error)
-                            state.record(alert.event_id, payload_id, "failed", alert.payload_size,
-                                         payload_id, 0, error)
-                            continue
-                        except (TransientError, AuthError):
-                            # Leave the event unprocessed; retry on a later scan
-                            # (the alert file offset has already advanced, so
-                            # keep it in a synthetic job).
-                            job = pending.get(payload_id)
-                            if job is None:
-                                job = UploadJob(payload_id, alert.payload_size, payload_id)
-                                pending[payload_id] = job
-                            job.events.append(alert)
-                            queued_events.add(alert.event_id)
-                            continue
-                        if head is None or not _remote_matches(head, alert.payload_size,
-                                                               payload_id):
-                            job = pending.get(payload_id)
-                            if job is None:
-                                job = UploadJob(payload_id, alert.payload_size, payload_id)
-                                pending[payload_id] = job
-                            job.events.append(alert)
-                            queued_events.add(alert.event_id)
-                            continue
-                        verified.add(payload_id)
-                    state.record(alert.event_id, payload_id, "uploaded", alert.payload_size,
-                                 payload_id, 0, None)
-                    continue
-
                 job = pending.get(payload_id)
-                if job is None:
-                    job = UploadJob(payload_id, alert.payload_size, payload_id)
-                    pending[payload_id] = job
-                elif job.payload_size != alert.payload_size:
-                    error = "conflicting payload_size for the same payload_id"
-                    failures.record(alert.event_id, payload_id, "failed", error)
-                    state.record(alert.event_id, payload_id, "failed", alert.payload_size,
-                                 payload_id, 0, error)
+                if job is None or job.next_attempt > now:
                     continue
-                job.events.append(alert)
-                queued_events.add(alert.event_id)
-                did_work = True
+                _process_pending_job(cfg, client, state, failures, pending,
+                                     queued_events, verified, payload_id)
 
-            if not pending:
-                if not did_work:
-                    if not _sleep(cfg.poll_interval):
-                        break
-                continue
-
-            payload_id = next(iter(pending))
-            job = pending[payload_id]
-            try:
-                done = _process_job(cfg, client, state, failures, job, verified)
-            except PermanentError as exc:
-                error = _sanitize(cfg, exc)
-                _mark_failed(cfg, state, failures, job, error, permanent=True)
-                done = True
-            except AuthError as exc:
-                error = _sanitize(cfg, exc)
-                if not job.auth_reported:
-                    _mark_failed(cfg, state, failures, job, error, permanent=False)
-                    job.auth_reported = True
-                else:
-                    failures.record(job.events[0].event_id, payload_id, "retry", error)
-                done = False
-            except TransientError as exc:
-                error = _sanitize(cfg, exc)
-                failures.record(job.events[0].event_id, payload_id, "retry", error)
-                if cfg.upload_max_attempts and job.attempts >= cfg.upload_max_attempts:
-                    _mark_failed(cfg, state, failures, job, error, permanent=False)
-                    done = True
-                else:
-                    done = False
-
-            if done:
-                for event in job.events:
-                    queued_events.discard(event.event_id)
-                pending.pop(payload_id, None)
-                continue
-
-            if not _sleep(_backoff(cfg, job.attempts)):
+            if _stop:
                 break
+
+            if pending:
+                # Sleep only until the earliest retry deadline, capped by
+                # POLL_INTERVAL so new spooled alerts are picked up promptly.
+                now = time.monotonic()
+                soonest = min(job.next_attempt for job in pending.values())
+                delay = min(max(0.0, soonest - now), float(cfg.poll_interval))
+                if delay > 0 and not _sleep(delay):
+                    break
+            elif not did_work and not blocked:
+                if not _sleep(cfg.poll_interval):
+                    break
     finally:
         if state is not None:
             state.close()

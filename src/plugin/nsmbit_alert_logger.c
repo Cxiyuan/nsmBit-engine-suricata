@@ -25,10 +25,15 @@
  * Suricata exits non-zero instead of silently losing an alert.
  *
  * Stream evidence is capped by EVIDENCE_STREAM_MAX_BYTES (default 1 MiB,
- * matching stream.reassembly.depth).  Reaching the cap sets
+ * matching stream.reassembly.depth, maximum 16 MiB).  Reaching the cap sets
  * payload_truncated=true and stops the reassembly callback.  Gaps between
  * reassembled blocks are represented with the same explicit
  * "[N bytes missing]" marker the official EVE alert stream logger uses.
+ *
+ * Startup cleanup is bounded: the alert-log tail is located by scanning
+ * backwards from EOF in fixed-size blocks (never by allocating the whole
+ * file), and stale payload temporary files left by a crash are removed only
+ * when they match this plugin's own ".tmp-<pid>-<seq>" naming scheme.
  *
  * Standard EVE, fast, Lua and file-store outputs are disabled in
  * suricata.yaml; this plugin must remain the single alert path.
@@ -49,6 +54,7 @@
 #include "util-debug.h"
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -65,9 +71,14 @@
 #define NSMBIT_SCHEMA_VERSION "1"
 #define NSMBIT_DEFAULT_STREAM_MAX_BYTES (1024ULL * 1024ULL)
 #define NSMBIT_DEFAULT_STREAM_MAX_BYTES_STR "1048576"
+/* Hard upper bound so a typo/over-large EVIDENCE_STREAM_MAX_BYTES cannot make
+ * a single alert consume or write unbounded spool space. */
+#define NSMBIT_MAX_STREAM_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
 #define NSMBIT_MAX_PATH 4096
 #define NSMBIT_MAX_BUCKET 256
 #define NSMBIT_MAX_PREFIX 512
+/* Fixed window for the backwards alert-log tail scan. */
+#define NSMBIT_TAIL_SCAN_BLOCK 65536U
 
 typedef struct NsmbitPayloadRef_ {
     bool has_payload;
@@ -123,7 +134,9 @@ static const char *EnvDefault(const char *name, const char *fallback)
 /**
  * Parse EVIDENCE_STREAM_MAX_BYTES.  Only a positive decimal byte count is
  * accepted; an empty, signed, non-numeric or overflowing value is fatal so a
- * typo cannot silently disable the evidence cap.
+ * typo cannot silently disable the evidence cap.  Values above the 16 MiB
+ * hard cap are also fatal: an accidentally huge value would let one alert
+ * fill the spool.
  */
 static uint64_t ParseStreamMaxBytes(const char *raw)
 {
@@ -146,6 +159,10 @@ static uint64_t ParseStreamMaxBytes(const char *raw)
         FatalError("nsmbit-alert: EVIDENCE_STREAM_MAX_BYTES must be a positive integer, got "
                    "\"%s\"",
                 raw);
+    }
+    if ((uint64_t)value > NSMBIT_MAX_STREAM_MAX_BYTES) {
+        FatalError("nsmbit-alert: EVIDENCE_STREAM_MAX_BYTES must be <= %llu, got \"%s\"",
+                (unsigned long long)NSMBIT_MAX_STREAM_MAX_BYTES, raw);
     }
     return (uint64_t)value;
 }
@@ -465,6 +482,99 @@ static void PersistPayload(const char *sha256_hex, const uint8_t *payload, size_
     FsyncDirOrDie(g_payload_dir, "payload");
 }
 
+/**
+ * Match only this plugin's temporary payload names: ".tmp-<digits>-<digits>"
+ * (see OpenTempPayloadFile).  Anything else in the payload directory is left
+ * untouched so startup cleanup can never delete a content-addressed object or
+ * an unrelated file.
+ */
+static bool IsOwnTempPayloadName(const char *name)
+{
+    const char *p = name;
+
+    if (strncmp(p, ".tmp-", 5) != 0) {
+        return false;
+    }
+    p += 5;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    if (*p != '-') {
+        return false;
+    }
+    p++;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    return *p == '\0';
+}
+
+/**
+ * Remove stale payload temp files left by a crash/SIGKILL.
+ *
+ * Only names produced by OpenTempPayloadFile are removed.  A failure to list
+ * or unlink one of our own temp files is fatal: silently leaving unbounded
+ * temp debris in the spool would hide a real spool/permission failure.
+ */
+static void CleanStaleTempPayloads(void)
+{
+    DIR *dir = NULL;
+    struct dirent *entry = NULL;
+    unsigned removed = 0;
+
+    dir = opendir(g_payload_dir);
+    if (dir == NULL) {
+        FatalError("nsmbit-alert: cannot open payload directory \"%s\" for temp cleanup: %s",
+                g_payload_dir, strerror(errno));
+    }
+
+    for (;;) {
+        char path[NSMBIT_MAX_PATH];
+
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+            if (errno != 0) {
+                int saved = errno;
+                closedir(dir);
+                FatalError("nsmbit-alert: cannot read payload directory \"%s\" for temp "
+                        "cleanup: %s", g_payload_dir, strerror(saved));
+            }
+            break;
+        }
+        if (!IsOwnTempPayloadName(entry->d_name)) {
+            continue;
+        }
+        if (MakePath(path, sizeof(path), g_payload_dir, entry->d_name) != 0) {
+            closedir(dir);
+            FatalError("nsmbit-alert: stale temp payload path too long in \"%s\"", g_payload_dir);
+        }
+        if (unlink(path) != 0 && errno != ENOENT) {
+            int saved = errno;
+            closedir(dir);
+            FatalError("nsmbit-alert: cannot remove stale temp payload \"%s\": %s", path,
+                    strerror(saved));
+        }
+        removed++;
+    }
+
+    if (closedir(dir) != 0) {
+        FatalError("nsmbit-alert: close of payload directory \"%s\" failed: %s",
+                g_payload_dir, strerror(errno));
+    }
+    if (removed > 0) {
+        SCLogNotice("nsmbit-alert: removed %u stale payload temp file(s) from \"%s\"", removed,
+                g_payload_dir);
+        FsyncDirOrDie(g_payload_dir, "payload");
+    }
+}
+
 static void CheckShaSelfTest(void)
 {
     static const char empty_digest[] =
@@ -489,6 +599,11 @@ static void CheckShaSelfTest(void)
  * lines are never deleted.  The truncation is fsynced to disk and to the
  * spool directory so a later restart sees the cleaned state.
  *
+ * The last newline is located by scanning BACKWARDS from EOF in fixed-size
+ * blocks.  Memory use is therefore bounded by NSMBIT_TAIL_SCAN_BLOCK
+ * regardless of how large the append-only alert log has grown; the whole file
+ * is never allocated.
+ *
  * This runs on startup (PluginInit) and after any crash, not only in normal
  * operation, so a partially written alert line cannot leave a corrupt durable
  * log.
@@ -497,9 +612,12 @@ static void CleanAlertLogTail(void)
 {
     int fd = -1;
     int wfd = -1;
-    size_t bytes = 0;
-    size_t complete_len = 0;
-    uint8_t *raw = NULL;
+    uint64_t bytes = 0;
+    uint64_t complete_len = 0;
+    uint64_t end = 0;
+    bool found = false;
+    uint8_t *block = NULL;
+    const size_t block_size = NSMBIT_TAIL_SCAN_BLOCK;
     struct stat st;
 
     fd = open(g_alerts_path, O_RDONLY | O_CLOEXEC);
@@ -524,29 +642,39 @@ static void CleanAlertLogTail(void)
         close(fd);
         FatalError("nsmbit-alert: alert log reports a negative size");
     }
-    bytes = (size_t)st.st_size;
+    bytes = (uint64_t)st.st_size;
 
-    raw = malloc(bytes);
-    if (raw == NULL) {
+    block = malloc(block_size);
+    if (block == NULL) {
         close(fd);
-        FatalError("nsmbit-alert: out of memory reading alert log (%zu bytes): %s", bytes,
-                strerror(ENOMEM));
+        FatalError("nsmbit-alert: cannot allocate %zu byte tail scan buffer: %s",
+                block_size, strerror(ENOMEM));
     }
 
-    /* Read the whole file in a loop; a single read() may legitimately return
-     * fewer bytes than requested.  A genuine short read (EOF before st_size)
-     * means the file changed underneath us: abort instead of guessing which
-     * bytes are complete and risk deleting complete lines. */
-    {
+    /* Walk backwards until the last '\n' is found.  A short read (EOF before
+     * the stat size) means the file changed underneath us: abort instead of
+     * guessing which bytes are complete and risk deleting complete lines. */
+    end = bytes;
+    while (end > 0 && !found) {
+        uint64_t start = end > (uint64_t)block_size ? end - (uint64_t)block_size : 0;
+        size_t want = (size_t)(end - start);
         size_t got = 0;
-        while (got < bytes) {
-            ssize_t n = read(fd, raw + got, bytes - got);
+
+        if (lseek(fd, (off_t)start, SEEK_SET) == (off_t)-1) {
+            int saved = errno;
+            free(block);
+            close(fd);
+            FatalError("nsmbit-alert: cannot seek alert log for tail cleanup: %s",
+                    strerror(saved));
+        }
+        while (got < want) {
+            ssize_t n = read(fd, block + got, want - got);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
                 int saved = errno;
-                free(raw);
+                free(block);
                 close(fd);
                 FatalError("nsmbit-alert: cannot read alert log for tail cleanup: %s",
                         strerror(saved));
@@ -556,30 +684,34 @@ static void CleanAlertLogTail(void)
             }
             got += (size_t)n;
         }
-        if (close(fd) != 0) {
-            free(raw);
-            FatalError("nsmbit-alert: close of alert log after reading failed: %s",
-                    strerror(errno));
-        }
-        if (got != bytes) {
-            free(raw);
+        if (got != want) {
+            free(block);
+            close(fd);
             FatalError("nsmbit-alert: short read of alert log (expected %zu bytes, got %zu); "
-                    "refusing to truncate", bytes, got);
+                    "refusing to truncate", want, got);
         }
+
+        for (size_t i = got; i > 0; i--) {
+            if (block[i - 1] == '\n') {
+                complete_len = start + (uint64_t)i;
+                found = true;
+                break;
+            }
+        }
+        end = start;
     }
 
-    /* Find the offset one past the last complete (newline-terminated) line.
-     * complete_len == 0 means the file holds no complete line at all. */
-    for (size_t i = bytes; i > 0; i--) {
-        if (raw[i - 1] == '\n') {
-            complete_len = i;
-            break;
-        }
-    }
-    free(raw);
-    raw = NULL;
+    free(block);
+    block = NULL;
 
-    if (complete_len == bytes) {
+    if (close(fd) != 0) {
+        FatalError("nsmbit-alert: close of alert log after reading failed: %s",
+                strerror(errno));
+    }
+    fd = -1;
+
+    /* found == false means the whole file is one unterminated line. */
+    if (found && complete_len == bytes) {
         SCLogDebug("nsmbit-alert: alerts.jsonl ends with a complete line; no tail cleanup needed");
         return;
     }
@@ -596,7 +728,7 @@ static void CleanAlertLogTail(void)
     if (ftruncate(wfd, (off_t)complete_len) != 0) {
         int saved = errno;
         close(wfd);
-        FatalError("nsmbit-alert: cannot truncate alert log \"%s\" to %zu bytes: %s",
+        FatalError("nsmbit-alert: cannot truncate alert log \"%s\" to %" PRIu64 " bytes: %s",
                 g_alerts_path, complete_len, strerror(saved));
     }
     if (fsync(wfd) != 0) {
@@ -608,8 +740,8 @@ static void CleanAlertLogTail(void)
         FatalError("nsmbit-alert: close of truncated alert log failed: %s", strerror(errno));
     }
 
-    SCLogWarning("nsmbit-alert: truncated %zu trailing bytes from alerts.jsonl (last partial line removed)",
-            bytes - complete_len);
+    SCLogWarning("nsmbit-alert: truncated %" PRIu64 " trailing bytes from alerts.jsonl "
+            "(last partial line removed)", bytes - complete_len);
     FsyncDirOrDie(g_spool_dir, "spool");
 }
 
@@ -925,7 +1057,10 @@ static void BuildStreamRef(NsmbitPayloadRef *ref, const Packet *p)
     toclient = (p->flowflags & FLOW_PKT_TOCLIENT) != 0;
     if (toserver == toclient) {
         /* Neither direction (or both) means there is no single stream whose
-         * bytes were inspected.  Do not guess; fall back to packet evidence. */
+         * bytes were inspected.  Do not guess and do not emit a fabricated
+         * to_client/to_server stream_direction; fall back to packet evidence
+         * (and then to none).  The EVE direction field is independently
+         * reported as "unknown" when the flow flags are indeterminate. */
         return;
     }
 
@@ -1019,10 +1154,16 @@ static void EmitAlert(const Packet *p, const PacketAlert *pa, const NsmbitPayloa
                 JbSetStringOrDie(js, "app_proto", app_proto);
             }
         }
-        if (p->flowflags & FLOW_PKT_TOSERVER) {
+        if ((p->flowflags & FLOW_PKT_TOSERVER) && !(p->flowflags & FLOW_PKT_TOCLIENT)) {
             JbSetStringOrDie(js, "direction", "to_server");
-        } else {
+        } else if ((p->flowflags & FLOW_PKT_TOCLIENT) &&
+                   !(p->flowflags & FLOW_PKT_TOSERVER)) {
             JbSetStringOrDie(js, "direction", "to_client");
+        } else {
+            /* Neither (or both) flow direction flags set: the direction is not
+             * determinable.  Report unknown instead of silently defaulting a
+             * real alert to to_client. */
+            JbSetStringOrDie(js, "direction", "unknown");
         }
     } else {
         JbSetUintOrDie(js, "flow_id", 0);
@@ -1220,6 +1361,9 @@ static void NsmbitPluginInit(void)
     CheckSameFilesystem(g_spool_dir, g_payload_dir);
     SpoolSelfCheck();
 
+    /* Remove crash-left payload temp files before any new alert is written, so
+     * the spool does not accumulate untracked non-content-addressed debris. */
+    CleanStaleTempPayloads();
     CleanAlertLogTail();
 
     g_alerts_fd =
