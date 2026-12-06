@@ -848,8 +848,8 @@ def _local_payload_path(cfg: Config, payload_id: str) -> str:
     return os.path.join(cfg.payload_dir, payload_id)
 
 
-def _remote_content_matches(head: dict, key: str, cfg: Config, payload_id: str,
-                            expected_size: int) -> bool:
+def _remote_content_matches(client: object, head: dict, key: str, cfg: Config,
+                            payload_id: str, expected_size: int) -> bool:
     """Verify remote object content equals the local spool object.
 
     Used when the HEAD sha256 metadata is missing or disagrees with the local
@@ -993,7 +993,8 @@ def _process_job(cfg: Config, client: object, state: StateStore, failures: Failu
                 return True
             # HEAD present but sha256 metadata missing/mismatched: verify content
             # by GET before trusting it.
-            if _remote_content_matches(head, key, cfg, job.payload_id, job.payload_size):
+            if _remote_content_matches(client, head, key, cfg, job.payload_id,
+                                       job.payload_size):
                 _mark_uploaded(cfg, state, job)
                 verified.add(job.payload_id)
                 LOG.info("payload %s present remotely with mismatched HEAD sha256; "
@@ -1013,7 +1014,8 @@ def _process_job(cfg: Config, client: object, state: StateStore, failures: Failu
     # or disagrees do we fetch the object and recompute its SHA-256; the event is
     # never marked uploaded on a size-only or metadata-only match.
     if not _remote_matches(head, job.payload_size, job.digest):
-        if not _remote_content_matches(head, key, cfg, job.payload_id, job.payload_size):
+        if not _remote_content_matches(client, head, key, cfg, job.payload_id,
+                                       job.payload_size):
             raise TransientError("remote content after upload does not match local spool object")
 
     _mark_uploaded(cfg, state, job)
