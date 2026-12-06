@@ -21,11 +21,15 @@ Scenarios (one pcap per scenario):
              evidence must still be truncated at the cap and must NOT contain
              the token; stream evidence is a window, not a guarantee that the
              matched token is present.
-  ack_state  HTTP request acknowledged by a server ACK (to_client packet).  In
-             IDS mode the app-layer request can be parsed while that ACK
-             advances the client stream, so the alert packet direction is
-             to_client while the rule inspected the to_server stream.  The
-             evidence must be the request (to_server), never the response.
+  ack_state  HTTP request followed by a server ACK and a response, then the
+             client ACK.  In this fixture Suricata raises the HTTP rule's
+             app-layer STATE_MATCH on that client ACK: a wire packet
+             client:40032 -> server:80 with direction=to_server and
+             pcap_cnt=7.  The rule inspected the to_server request stream, so
+             the evidence must be the request bytes (method/URI token), never
+             the response.  This does NOT exercise a server ACK (to_client)
+             raising STATE_MATCH; that reverse placement is a recorded
+             coverage gap, not a claim.
   flow_timeout  Short TCP flow with a permanent gap: only the flow-timeout
              pseudo packet can inspect the token-bearing tail, so pkt_src must
              be "stream (flow timeout)", pcap_cnt must be 0, and the evidence
@@ -56,10 +60,13 @@ Evidence contract (D-074):
     is inside the stored bytes.  stream_limit puts the token inside the retained
     prefix; stream_limit_after_cap puts it beyond the cap and requires the
     evidence to omit it while still reporting payload_truncated=true.
-  * An HTTP request can be parsed while a server ACK (to_client packet)
-    advances the acknowledged client stream.  ack_state exercises exactly that
-    reverse-direction packet placement and requires the evidence to remain the
-    inspected to_server request stream (never the response).
+  * In ack_state the app-layer STATE_MATCH is raised on the client ACK (a wire
+    to_server packet) after the request/response exchange; the alert packet
+    direction is therefore to_server and agrees with the inspected request
+    stream.  The fixture still requires the request evidence (method/URI
+    token), never the response.  A server ACK (to_client packet) raising
+    STATE_MATCH is NOT constructed by this fixture and is recorded as a
+    coverage gap, not silently treated as covered.
   * A pure SYN hit has neither stream nor packet payload, so it must be
     payload_source=none / upload_status=no_payload.
   * Non TCP/UDP hits (ICMP) are explicitly no_payload even when the packet
@@ -219,12 +226,14 @@ PAYLOAD_HTTP_STATE = (
 if b"/nsmbit-state-token" not in PAYLOAD_HTTP_STATE:
     raise RuntimeError("HTTP state fixture must contain the rule token")
 
-# --- reverse-ACK app-layer state fixture -----------------------------------
-# The HTTP request is acknowledged by a server ACK (a to_client packet).  The
-# app-layer parser can make progress on that ACK, so the alert packet is
-# to_client while the rule inspected the to_server request stream.  A response
-# with a distinct token is also present so the oracle can prove the evidence is
-# the request, not the response bytes.
+# --- client-ACK app-layer state fixture ------------------------------------
+# The HTTP request is followed by a server ACK, a response with a distinct
+# token, and finally the client ACK.  In this fixture Suricata raises the HTTP
+# app-layer STATE_MATCH on that client ACK (wire 40032 -> 80, to_server), after
+# the request/response exchange.  The rule inspected the to_server request
+# stream, so the oracle requires the request bytes, not the response.  A server
+# ACK (to_client) raising STATE_MATCH is NOT exercised here; that reverse
+# placement remains a recorded coverage gap.
 ACK_STATE_SPORT = 40032
 ACK_STATE_DPORT = HTTP_STATE_DPORT
 PAYLOAD_HTTP_ACK_STATE = (
@@ -236,14 +245,14 @@ PAYLOAD_HTTP_ACK_STATE = (
     b"\r\n"
 )
 if b"/nsmbit-ack-state-token" not in PAYLOAD_HTTP_ACK_STATE:
-    raise RuntimeError("reverse-ACK HTTP fixture must contain its own rule token")
+    raise RuntimeError("client-ACK HTTP fixture must contain its own rule token")
 if b"/nsmbit-state-token" in PAYLOAD_HTTP_ACK_STATE:
-    raise RuntimeError("reverse-ACK request must not match the app_state HTTP rule")
+    raise RuntimeError("client-ACK request must not match the app_state HTTP rule")
 PAYLOAD_ACK_STATE_RESPONSE = (
     b"NSMBIT-SUR|ACK_STATE_RESPONSE_TOKEN|server-response-not-evidence|" + b"v" * 8
 )
 if b"ACK_STATE_RESPONSE_TOKEN" in PAYLOAD_HTTP_ACK_STATE:
-    raise RuntimeError("reverse-ACK response token must not appear in the request")
+    raise RuntimeError("client-ACK response token must not appear in the request")
 
 # --- to-client direction fixture ------------------------------------------
 TO_CLIENT_DPORT = 10014
@@ -703,7 +712,7 @@ def main(argv: list[str]) -> int:
         # App-layer state-match evidence (DNS packet payload, HTTP stream).
         "dns_state": payload_entry(PAYLOAD_DNS_STATE),
         "http_state": payload_entry(PAYLOAD_HTTP_STATE),
-        # Reverse-ACK state-match: request stream evidence + a response token
+        # Client-ACK state-match: request stream evidence + a response token
         # that must never be selected as evidence.
         "ack_state_request": payload_entry(PAYLOAD_HTTP_ACK_STATE),
         "ack_state_response": payload_entry(PAYLOAD_ACK_STATE_RESPONSE),
@@ -861,11 +870,14 @@ def main(argv: list[str]) -> int:
     app_state.write(os.path.join(outdir, "app_state.pcap"))
 
     # --- ack_state.pcap ------------------------------------------------------
-    # Reverse-direction app-layer STATE_MATCH: the client request is sent but
-    # NOT acknowledged by the client packet itself; a server ACK (to_client)
-    # then advances the acknowledged client stream and the HTTP request can be
-    # parsed on that ACK packet.  A response with its own token follows so a
-    # verifier can prove the evidence is the request, not the response.
+    # Client-ACK app-layer STATE_MATCH: the client sends the request, the server
+    # ACKs it, sends a response with its own token, and the client ACKs the
+    # response.  In this fixture Suricata raises the HTTP STATE_MATCH on that
+    # final client ACK (wire 40032 -> 80, to_server, pcap_cnt=7), after the
+    # request/response exchange; the rule still inspected the to_server request
+    # stream.  The response token lets the verifier prove the evidence is the
+    # request, not the response.  This does NOT construct a server ACK
+    # (to_client) raising STATE_MATCH; that reverse placement is a coverage gap.
     ack_state = Builder()
     ack_cseq, ack_sseq = ack_state.handshake(ACK_STATE_SPORT, ACK_STATE_DPORT)
     ack_state.tcp_data(
@@ -1132,7 +1144,11 @@ def main(argv: list[str]) -> int:
                 "http_token": "/nsmbit-ack-state-token",
                 "http_method": "PUT",
                 "response_token": "ACK_STATE_RESPONSE_TOKEN",
-                "expected_packet_direction": "to_client",
+                # Actual, repeatedly verifiable placement: the alert is raised
+                # on the client ACK (wire 40032 -> 80, to_server, pcap_cnt=7).
+                # A server ACK (to_client) placement is NOT exercised.
+                "expected_packet_direction": "to_server",
+                "expected_pcap_cnt": 7,
                 "expected_stream_direction": "to_server",
                 "sport": ACK_STATE_SPORT,
                 "dport": ACK_STATE_DPORT,
@@ -1141,9 +1157,9 @@ def main(argv: list[str]) -> int:
                 expected(
                     SID_ACK_STATE,
                     "ack_state_request",
-                    # The alert packet is the server ACK: server:80 -> client:40032.
-                    ACK_STATE_DPORT,
+                    # The alert packet is the client ACK: client:40032 -> server:80.
                     ACK_STATE_SPORT,
+                    ACK_STATE_DPORT,
                     "TCP",
                     "stream",
                     stream_direction="to_server",

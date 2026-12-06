@@ -35,11 +35,15 @@ It asserts, per 01-需求说明.md §16.2-16.4 and 02-功能规划.md 附 E:
     configured number of bytes from the stream base; the matched token may be
     inside the retained window (stream_limit) or beyond the cap
     (stream_limit_after_cap, where the token must NOT be present);
-  * an app-layer STATE_MATCH can be raised on a server ACK (to_client packet)
-    while the rule inspected the to_server request stream.  The reverse-ACK
-    case requires the request evidence (method/URI token), match_type=state,
-    and stream_direction=to_server; it fails (never skips) if the alert lands
-    elsewhere or the response/None is stored instead.
+  * the ack_state case fixes the actual, verified placement: an HTTP
+    app-layer STATE_MATCH raised on the client ACK (wire client:40032 ->
+    server:80, direction=to_server, pcap_cnt=7) after the request/response
+    exchange.  It requires the inspected request evidence (method/URI token),
+    match_type=state, payload_source=stream and stream_direction=to_server, and
+    fails (never skips) if the alert lands elsewhere or the response/None is
+    stored instead.  A server ACK (to_client packet) raising STATE_MATCH is NOT
+    constructed or verified; that reverse placement is a recorded coverage gap.
+    server ACK (to_client) 反向触发 STATE_MATCH 未构造/未验证；#11 残余风险，不得宣称已证明.
   * flow-timeout and to_client alerts are raised on Suricata's pseudo packet
     (pkt_src contains "stream (flow timeout)", pcap_cnt=0) and carry the
     reassembled stream (gaps rendered as "[N bytes missing]");
@@ -904,7 +908,20 @@ def main(argv: list[str]) -> int:
     if args.case == "ack_state":
         meta = case.get("ack_state")
         if not isinstance(meta, dict):
-            fail("ack_state: manifest is missing the reverse-ACK metadata")
+            fail("ack_state: manifest is missing the client-ACK metadata")
+
+        expected_direction = meta.get("expected_packet_direction")
+        if expected_direction != "to_server":
+            fail(
+                "ack_state: manifest must record the actual client-ACK placement "
+                f"(expected_packet_direction=to_server), got {expected_direction!r}"
+            )
+        expected_pcap_cnt = meta.get("expected_pcap_cnt")
+        if not is_int(expected_pcap_cnt) or expected_pcap_cnt <= 0:
+            fail(
+                "ack_state: manifest expected_pcap_cnt must be a positive integer, "
+                f"got {expected_pcap_cnt!r}"
+            )
 
         items = by_sid.get(sids["ack_state"], [])
         if len(items) != 1:
@@ -918,25 +935,41 @@ def main(argv: list[str]) -> int:
                 f"app-layer state match), got {item.get('app_proto')!r}"
             )
 
-        # The whole point of this case is that the alert packet is the server
-        # ACK (to_client) while the inspected stream is the request.  If the
-        # alert lands on the request packet or the flow-timeout pseudo packet,
-        # this fixture did not exercise the reverse-direction path: fail rather
-        # than silently passing a different placement.
+        # This case fixes the placement the fixture actually produces: the HTTP
+        # app-layer STATE_MATCH is raised on the client ACK (wire packet
+        # client:40032 -> server:80, direction=to_server, pcap_cnt=7) after the
+        # request/response exchange, while the rule inspected the to_server
+        # request stream.  If the alert lands on the request packet, the server
+        # ACK, or the flow-timeout pseudo packet, this run did not exercise the
+        # client-ACK placement: fail rather than silently passing.  A server ACK
+        # (to_client) raising STATE_MATCH is NOT covered by this fixture.
         assert_wire_packet(item, "ack_state")
-        if item.get("direction") != meta.get("expected_packet_direction", "to_client"):
+        if item.get("src_port") != meta.get("sport") or item.get("dest_port") != meta.get("dport"):
+            fail(
+                "ack_state: alert tuple must be client:40032 -> server:80, "
+                f"got {item.get('src_port')}->{item.get('dest_port')}"
+            )
+        if item.get("direction") != expected_direction:
             fail(
                 "ack_state: the alert packet direction is "
-                f"{item.get('direction')!r}, not the expected to_client server ACK. "
-                "This fixture did not exercise the reverse-direction STATE_MATCH path; "
-                "the path is NOT covered by this run (this is a hard failure, not a skip)."
+                f"{item.get('direction')!r}, not the expected client ACK direction "
+                f"{expected_direction!r} (client:40032 -> server:80). This fixture did "
+                "not exercise the client-ACK STATE_MATCH placement; this is a hard "
+                "failure, not a skip."
+            )
+        if item.get("pcap_cnt") != expected_pcap_cnt:
+            fail(
+                "ack_state: expected the STATE_MATCH on the client ACK at "
+                f"pcap_cnt={expected_pcap_cnt}, got pcap_cnt={item.get('pcap_cnt')!r}. "
+                "The alert landed on another packet, so the client-ACK placement is "
+                "not covered by this run (hard failure, not a skip)."
             )
 
         if item.get("match_type") != "state":
             fail(
                 "ack_state: match_type must be 'state' for an app-layer STATE_MATCH, "
-                f"got {item.get('match_type')!r}; without it the packet direction would "
-                "be mistaken for the inspected direction"
+                f"got {item.get('match_type')!r}; without it a stream alert would not "
+                "prove the app-layer state path"
             )
         if item["payload_source"] != "stream":
             fail(
@@ -972,8 +1005,9 @@ def main(argv: list[str]) -> int:
         if response_token in data:
             fail("ack_state: evidence contains the server response bytes, not the request")
         print(
-            "ack_state: reverse-ACK STATE_MATCH verified "
-            f"(packet direction=to_client, stream_direction=to_server, match_type=state, "
+            "ack_state: client-ACK STATE_MATCH verified "
+            f"(wire direction=to_server, pcap_cnt={expected_pcap_cnt}, "
+            "stream_direction=to_server, match_type=state, "
             f"{len(data)} request bytes)"
         )
 

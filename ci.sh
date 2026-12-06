@@ -41,9 +41,12 @@
 #         raised on the pseudo packet (pkt_src "stream (flow timeout)",
 #         pcap_cnt=0) with seg1 + "[N bytes missing]" + seg2 evidence;
 #         app_state.pcap proves app-layer STATE_MATCH for DNS (packet evidence)
-#         and HTTP (stream evidence); to_client.pcap proves stream_direction
-#         to_client; icmp_no_payload.pcap proves non TCP/UDP hits stay
-#         no_payload with no object.
+#         and HTTP (stream evidence); ack_state.pcap proves a client-ACK wire
+#         STATE_MATCH (40032 -> 80, to_server, pcap_cnt=7) carrying the
+#         to_server request evidence -- a server ACK (to_client) reverse
+#         placement is NOT constructed and remains a recorded gap;
+#         to_client.pcap proves stream_direction to_client; icmp_no_payload.pcap
+#         proves non TCP/UDP hits stay no_payload with no object.
 #       - object index from S3_BUCKET/S3_PREFIX (NSMBIT_MINIO_BUCKET/
 #         NSMBIT_MINIO_PREFIX accepted as aliases); key = <prefix><sha256>.
 #       - plugin is the only alert writer; no EVE/fast/stats/http/dns/tls/flow/
@@ -516,19 +519,32 @@ Runtime coverage gap 1: direction=unknown
   those branches is not observable by this suite and must be flagged by review
   before acceptance.
 
-Reverse-ACK STATE_MATCH (P1 #11): ack_state.pcap is a hard gate, not a skip
-  Requirement: an HTTP request parsed while a server ACK (to_client packet)
-  advances the client stream must still store the inspected to_server request
-  stream, with match_type=state and request method/URI evidence, never the
-  response/None.
-  What is covered: ack_state.pcap sends the request, then a server ACK, then a
-  response with a distinct token.  verify_alerts.py requires the alert to be a
-  wire to_client packet, match_type=state, stream_direction=to_server, and the
-  exact request bytes (response token absent).  If Suricata places the alert on
-  the request packet or on the flow-timeout pseudo packet, the case FAILS with
-  an explicit "path not exercised" message; it is never reported as covered.
-  If Actions shows that placement, the fixture must be reworked (this is a
-  known verification requirement, not a pass).
+Client-ACK STATE_MATCH (P1 #11): ack_state.pcap is a hard gate, not a skip
+  Requirement: an HTTP app-layer STATE_MATCH must store the inspected
+  to_server request stream, with match_type=state and request method/URI
+  evidence, never the response/None.
+  What is covered: ack_state.pcap sends the request, a server ACK, a response
+  with a distinct token, then the client ACK.  In this fixture Suricata raises
+  the STATE_MATCH on the client ACK: a wire packet 40032 -> 80,
+  direction=to_server, pcap_cnt=7, after the request/response exchange.
+  verify_alerts.py requires exactly that wire client-ACK placement,
+  payload_source=stream, stream_direction=to_server, and the exact request
+  bytes (response token absent).  If Suricata places the alert on the request
+  packet, the server ACK, or the flow-timeout pseudo packet, the case FAILS
+  with an explicit placement message; it is never reported as covered.
+
+Server-ACK reverse-direction STATE_MATCH (P1 #11 residual risk): NOT covered
+  Requirement from the original risk: an HTTP request parsed while a server
+  ACK (to_client packet) advances the client stream must still store the
+  inspected to_server request stream.
+  What is NOT covered: this suite never constructs or verifies a STATE_MATCH
+  raised on a to_client server ACK.  ack_state.pcap only produces the
+  client-ACK placement above, where direction=to_server equals
+  stream_direction=to_server; the "alert packet direction disagrees with the
+  inspected stream direction" path is untested.
+  server ACK (to_client) 反向触发 STATE_MATCH 未构造/未验证；#11 残余风险，不得宣称已证明.
+  A future fixture must add a real server-ACK placement before this can be
+  claimed.
 
 Runtime/documented gap 3: spool-root crash temp files
   The plugin cleans only payloads/.tmp-<pid>-<seq> on startup.  Spool-root
@@ -542,7 +558,7 @@ Runtime/documented gap 4: peak RSS is not measured
   Peak RSS/memory-ceiling measurement is not performed in this CI; an RSS
   regression that still fits the runner would not be detected here.
 
-D-094 field status: ack_state requires match_type=state on the reverse-ACK
+D-094 field status: ack_state requires match_type=state on the client-ACK
   alert.  This suite does not assert pseudo/fallback/gap_reason/
   truncated_reason values for every case; those remain acceptance review
   items and are not silently treated as verified.
@@ -551,7 +567,7 @@ Not an engine-CI responsibility: deployment retention (bucket lifecycle/WORM,
 disk quotas, state rotation) and 1G throughput.  The workflow never prunes
 spool/state/MinIO objects; operators own retention.
 EOF
-printf 'recorded runtime coverage gaps (direction=unknown, reverse-ACK placement, spool-root temp, RSS)\n'
+printf 'recorded runtime coverage gaps (direction=unknown, client-ACK placement + uncovered server-ACK reverse STATE_MATCH, spool-root temp, RSS)\n'
 
 run_engine_case basic
 run_engine_case stream
@@ -572,13 +588,16 @@ run_engine_case stream_limit_after_cap --docker-env "EVIDENCE_STREAM_MAX_BYTES=$
 # app-layer STATE_MATCH (DNS packet evidence, HTTP stream evidence).
 run_engine_case flow_timeout
 run_engine_case app_state
-# P1 #11: reverse-ACK app-layer STATE_MATCH.  The HTTP request is parsed while a
-# server ACK (to_client packet) advances the client stream; the verifier
-# requires the alert to land on that wire to_client packet and still store the
-# inspected to_server request stream with match_type=state.  If the alert lands
-# elsewhere this case fails (no silent pass): the path is not covered.
+# P1 #11: client-ACK app-layer STATE_MATCH.  In this fixture Suricata raises
+# the STATE_MATCH on the client ACK (wire 40032 -> 80, direction=to_server,
+# pcap_cnt=7) after the request/response exchange; the verifier requires that
+# exact wire placement plus the inspected to_server request stream with
+# match_type=state.  If the alert lands elsewhere (request packet, server ACK,
+# or flow-timeout pseudo packet) this case fails (no silent pass).
+# The server ACK (to_client) reverse-direction STATE_MATCH is NOT constructed or
+# verified here; it is recorded in coverage-gaps as P1 #11 residual risk.
 # This case runs after the uploader fault-injection evidence so a placement
-# regression in the reverse-ACK fixture does not hide the uploader results;
+# regression in the client-ACK fixture does not hide the uploader results;
 # it is still a hard gate that fails the whole run.
 # P1 #6: to_client direction must use the server stream and report to_client.
 run_engine_case to_client
@@ -1579,9 +1598,10 @@ printf 'alerts.jsonl sha256 after uploader: %s\n' "$ALERTS_SHA_AFTER"
     "uploader modified alerts.jsonl; alert rows must be immutable"
 
 # ---------------------------------------------------------------------------
-# Reverse-ACK STATE_MATCH evidence (P1 #11).  Kept after the uploader fault
+# Client-ACK STATE_MATCH evidence (P1 #11).  Kept after the uploader fault
 # injection so its evidence is produced even if this engine-placement case
-# fails; it is still a required gate (non-zero exit stops the run).
+# fails; it is still a required gate (non-zero exit stops the run).  The server
+# ACK (to_client) reverse placement is NOT covered; see coverage-gaps.txt.
 run_engine_case ack_state
 
 # ---------------------------------------------------------------------------

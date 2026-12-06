@@ -49,7 +49,7 @@ jobs:
           if docker ps -aq | grep -q .; then
             for id in $(docker ps -aq); do
               echo "=== container ${id} ==="
-              docker inspect --format '{{.Name}} status={{.Status}} exit={{.ExitCode}}' "$id"
+              docker inspect --format '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}}' "$id"
               if ! docker logs "$id"; then
                 echo "note: container logs unavailable for ${id}"
               fi
