@@ -21,7 +21,7 @@ ARG CORES=2
 # pinned base image and does not drift with network/EPEL updates.
 RUN dnf -y install epel-release dnf-plugins-core \
     && dnf config-manager --set-enabled crb \
-    && dnf install \
+    && dnf -y install \
         autoconf \
         automake \
         cbindgen \
@@ -61,7 +61,7 @@ RUN dnf -y install epel-release dnf-plugins-core \
         which \
         zlib-devel \
     && if [ "${TARGETARCH}" = "amd64" ] || [ "$(uname -m)" = "x86_64" ]; then \
-        dnf install hyperscan-devel; \
+        dnf -y install hyperscan-devel; \
     fi \
     && dnf clean all
 
