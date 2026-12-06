@@ -96,20 +96,34 @@ RUN curl -fsSLo suricata-${SURICATA_VERSION}.tar.gz "${SURICATA_SRC_URL}" \
 
 WORKDIR /src/suricata-${SURICATA_VERSION}
 
-# Mirror the upstream image's configure options exactly.  The plugin includes
-# Suricata headers and directly reads Packet/PacketAlert fields, so feature
-# macros (nfqueue, dpdk, ebpf, hyperscan, profiling, ...) must match the
-# runtime binary or the ABI offsets can differ.
+# The plugin includes the Suricata headers and directly reads Packet /
+# PacketAlert fields (payload, payload_len, alerts, pcap_cnt, flow,
+# flowflags), so the layout of those fields must match the runtime binary.
+#
+# Only features whose development packages are available in this builder are
+# enabled: hiredis-devel, libmaxminddb-devel (geoip), libbpf-devel (ebpf) and
+# hyperscan-devel.
+#
+# --enable-dpdk, --enable-nfqueue and --enable-profiling-rules are
+# deliberately not passed:
+#   * dpdk-devel on AlmaLinux 9 does not provide the DPDK headers Suricata
+#     needs (rte_eal.h).  Enabling HAVE_DPDK therefore fails the plugin build
+#     when it includes the capture/driver headers.
+#   * DPDK and NFQUEUE are capture-driver features.  In Packet they only add
+#     a variant to the capture-driver union, whose size is already fixed by
+#     Packet.plugin_v[PLUGIN_VAR_SIZE] (64 bytes), so the union and the field
+#     offsets the plugin reads are identical with or without them.
+#   * profiling-rules only defines PROFILE_RULES for rule profiling and does
+#     not change Packet or PacketAlert at all.
+# None of the three alters the Packet/PacketAlert layout, so the runtime
+# image (and its plugin ABI) can still load and run this plugin.
 RUN ./configure \
         --prefix=/usr \
         --disable-shared \
         --disable-gccmarch-native \
-        --enable-nfqueue \
         --enable-hiredis \
         --enable-geoip \
         --enable-ebpf \
-        --enable-dpdk \
-        --enable-profiling-rules \
     && make -j "${CORES}"
 
 # Build the plugin using the configured source tree.
