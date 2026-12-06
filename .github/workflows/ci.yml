@@ -113,15 +113,29 @@ jobs:
             tests/out/engine-basic/spool/alerts.jsonl \
             tests/out/engine-stream/spool/alerts.jsonl \
             tests/out/engine-stream_limit/spool/alerts.jsonl \
+            tests/out/engine-stream_limit_after_cap/spool/alerts.jsonl \
             tests/out/engine-flow_timeout/spool/alerts.jsonl \
             tests/out/engine-app_state/spool/alerts.jsonl \
+            tests/out/engine-ack_state/spool/alerts.jsonl \
             tests/out/engine-to_client/spool/alerts.jsonl \
             tests/out/engine-icmp_no_payload/spool/alerts.jsonl \
             tests/out/engine-jumbo/spool/alerts.jsonl \
             tests/out/engine-stress/spool/alerts.jsonl \
             tests/out/engine-stress_workers/spool/alerts.jsonl \
+            tests/out/temp-cleanup/spool/.plugin-ready \
+            tests/out/cap-limit-reject/stderr.log \
+            tests/out/large-alert-tail/spool/alerts.jsonl \
             tests/out/uploader-state-down/upload_state.jsonl \
+            tests/out/uploader-state-queue-bounded/upload_state.jsonl \
+            tests/out/uploader-state-queue-bounded/scanner.offset \
+            tests/out/uploader-state-late-bucket/upload_state.jsonl \
+            tests/out/uploader-state-late-bucket/scanner.offset \
+            tests/out/uploader-state-restart-window/upload_state.jsonl \
+            tests/out/uploader-state-restart-window/scanner.offset \
+            tests/out/uploader-restart.log \
             tests/out/objects-after-recovery.json \
+            tests/out/objects-after-queue-recovery.json \
+            tests/out/objects-after-state-restart.json \
             tests/out/evidence-summary.txt; do
             if [ ! -s "$path" ]; then
               echo "::error::successful run is missing required evidence: $path"

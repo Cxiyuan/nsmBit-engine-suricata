@@ -88,6 +88,8 @@ FIXTURES="$REPO_ROOT/tests/fixtures/generated"
 MANIFEST="$FIXTURES/manifest.json"
 
 CONTAINERS=""
+# Extra -e arguments for the next run_uploader call (queue/state bounds).
+RUN_UPLOADER_EXTRA_ENV=()
 
 fail() {
     echo "::error::$*" >&2
@@ -297,6 +299,19 @@ docker run --rm --network none \
     --uploader /usr/local/bin/nsmbit-suricata-uploader \
     --workdir /out/bounded-state
 
+section "Uploader queue bounds, backpressure and fair rotation (real classes)"
+queues_dir="$OUT/uploader-queues"
+rm -rf "$queues_dir"
+mkdir -p "$queues_dir"
+chmod 0777 "$queues_dir"
+docker run --rm --network none \
+    -v "$REPO_ROOT/tests:/tests:ro" \
+    -v "$OUT:/out" \
+    --entrypoint python3 "$UPLOADER_IMAGE" \
+    /tests/verify_uploader_queues.py \
+    --uploader /usr/local/bin/nsmbit-suricata-uploader \
+    --workdir /out/uploader-queues
+
 section "Fault injection: CHECK_REMOTE=false with DELETE_AFTER_UPLOAD=true is rejected"
 combo_dir="$OUT/failure-config-combo"
 rm -rf "$combo_dir"
@@ -363,7 +378,7 @@ printf 'unwritable-state exit code: %s\n' "$state_ro_rc"
 section "Generate deterministic TEST-NET fixtures (pcaps, rules, manifest)"
 python3 tests/fixtures/make_fixtures.py "$FIXTURES"
 [ -s "$MANIFEST" ] || fail "fixture manifest is missing"
-for pcap in basic stream stream_limit flow_timeout app_state to_client icmp_no_payload jumbo stress stress_workers negative; do
+for pcap in basic stream stream_limit stream_limit_after_cap flow_timeout app_state ack_state to_client icmp_no_payload jumbo stress stress_workers negative; do
     [ -s "$FIXTURES/$pcap.pcap" ] || fail "fixture pcap is missing: $pcap.pcap"
 done
 [ -s "$FIXTURES/rules.rules" ] || fail "fixture rules are missing"
@@ -472,6 +487,23 @@ grep -Fq 'JbSetStringOrDie(js, "direction", "unknown")' src/plugin/nsmbit_alert_
     || fail "plugin no-flow alert branch no longer writes direction=unknown"
 grep -Fq 'JbSetUintOrDie(js, "flow_id", 0)' src/plugin/nsmbit_alert_logger.c \
     || fail "plugin no-flow alert branch no longer writes flow_id=0"
+grep -Fq 'if (to_server == to_client)' src/plugin/nsmbit_alert_logger.c \
+    || fail "plugin no longer refuses to fabricate a stream direction when flowflags are ambiguous"
+
+section "Static contract: startup tail scan and stream cap are hard bounds"
+grep -Fq '#define NSMBIT_TAIL_SCAN_BLOCK 65536U' src/plugin/nsmbit_alert_logger.c \
+    || fail "startup tail scan no longer uses a fixed-size block"
+grep -Fq 'malloc(block_size)' src/plugin/nsmbit_alert_logger.c \
+    || fail "startup tail scan no longer allocates only the fixed block"
+if grep -Eq 'malloc\((st\.st_size|bytes|\(size_t\)bytes)\)' src/plugin/nsmbit_alert_logger.c; then
+    fail "startup tail scan appears to allocate the whole alerts.jsonl size"
+fi
+grep -Fq '#define NSMBIT_MAX_STREAM_MAX_BYTES (16ULL * 1024ULL * 1024ULL)' src/plugin/nsmbit_alert_logger.c \
+    || fail "stream evidence hard cap is missing or changed"
+grep -Fq 'if ((uint64_t)value > NSMBIT_MAX_STREAM_MAX_BYTES)' src/plugin/nsmbit_alert_logger.c \
+    || fail "stream evidence cap is parsed but not rejected above the hard maximum"
+printf 'static bounds: tail scan block + 16 MiB stream cap verified in source\n'
+
 cat >"$OUT/coverage-gaps.txt" <<'EOF'
 Runtime coverage gap 1: direction=unknown
   Requirement: an alert on a packet with no flow must report direction=unknown
@@ -479,29 +511,47 @@ Runtime coverage gap 1: direction=unknown
   Why uncovered: Suricata creates a flow for every IP packet and ARP has no
   alert rule protocol, so no deterministic pcap can produce p->flow == NULL.
   What is covered: ci.sh statically asserts the plugin no-flow branch writes
-  direction=unknown and flow_id=0.  Any runtime regression in that branch is
-  not observable by this suite and must be flagged by review before acceptance.
+  direction=unknown and flow_id=0, and that it refuses to fabricate a stream
+  direction when both/neither flowflags are set.  Any runtime regression in
+  those branches is not observable by this suite and must be flagged by review
+  before acceptance.
 
-Runtime coverage gap 2: app-layer STATE_MATCH parsed on a wire ACK packet
-  Requirement: a TCP app-layer alert must still store the stream the rule
-  inspected (to_server for a request), with payload_source=stream.
-  What is covered: app_state.pcap raises a STATE_MATCH HTTP request on the
-  flow-timeout pseudo packet, where the packet direction and the inspected
-  stream match.  DNS STATE_MATCH is covered on the UDP wire packet.
-  What is NOT covered: in IDS mode an HTTP request can be parsed while a
-  server ACK (to_client packet) advances the client stream.  The plugin picks
-  evidence by the alert packet's flowflags, so that path would select the
-  server stream instead of the inspected client stream (wrong direction; often
-  no_payload, or response bytes).  No deterministic fixture in this suite
-  proves that path; it needs a product/developer decision (either the plugin
-  must use the inspected stream direction, or the limitation must be
-  accepted).  This is reported, not silently skipped.
+Reverse-ACK STATE_MATCH (P1 #11): ack_state.pcap is a hard gate, not a skip
+  Requirement: an HTTP request parsed while a server ACK (to_client packet)
+  advances the client stream must still store the inspected to_server request
+  stream, with match_type=state and request method/URI evidence, never the
+  response/None.
+  What is covered: ack_state.pcap sends the request, then a server ACK, then a
+  response with a distinct token.  verify_alerts.py requires the alert to be a
+  wire to_client packet, match_type=state, stream_direction=to_server, and the
+  exact request bytes (response token absent).  If Suricata places the alert on
+  the request packet or on the flow-timeout pseudo packet, the case FAILS with
+  an explicit "path not exercised" message; it is never reported as covered.
+  If Actions shows that placement, the fixture must be reworked (this is a
+  known verification requirement, not a pass).
+
+Runtime/documented gap 3: spool-root crash temp files
+  The plugin cleans only payloads/.tmp-<pid>-<seq> on startup.  Spool-root
+  .tmp-* (used for .plugin-ready) and .write-probe-* files left by SIGKILL are
+  still not cleaned (issue #7 residual).  ci.sh covers payloads temp cleanup
+  and preservation of non-matching files; it does not claim root cleanup.
+
+Runtime/documented gap 4: peak RSS is not measured
+  Startup tail cleanup uses a fixed 64 KiB block (statically asserted) and a
+  >20 MiB alerts.jsonl startup case proves it starts and preserves history.
+  Peak RSS/memory-ceiling measurement is not performed in this CI; an RSS
+  regression that still fits the runner would not be detected here.
+
+D-094 field status: ack_state requires match_type=state on the reverse-ACK
+  alert.  This suite does not assert pseudo/fallback/gap_reason/
+  truncated_reason values for every case; those remain acceptance review
+  items and are not silently treated as verified.
 
 Not an engine-CI responsibility: deployment retention (bucket lifecycle/WORM,
 disk quotas, state rotation) and 1G throughput.  The workflow never prunes
 spool/state/MinIO objects; operators own retention.
 EOF
-printf 'recorded runtime coverage gaps (direction=unknown, ACK-parsed state match)\n'
+printf 'recorded runtime coverage gaps (direction=unknown, reverse-ACK placement, spool-root temp, RSS)\n'
 
 run_engine_case basic
 run_engine_case stream
@@ -514,10 +564,22 @@ STREAM_LIMIT_BYTES="$(python3 -c \
     "$MANIFEST")"
 [ -n "$STREAM_LIMIT_BYTES" ] || fail "stream_limit cap is missing from the fixture manifest"
 run_engine_case stream_limit --docker-env "EVIDENCE_STREAM_MAX_BYTES=${STREAM_LIMIT_BYTES}"
+# Stream evidence is a capped window, not a token locator.  This case puts the
+# rule token after the cap: detection still matches the full stream, but the
+# stored prefix must omit the token and set payload_truncated=true.
+run_engine_case stream_limit_after_cap --docker-env "EVIDENCE_STREAM_MAX_BYTES=${STREAM_LIMIT_BYTES}"
 # P1 #5: flow-timeout pseudo packet (ACKed short flow with a permanent gap) and
 # app-layer STATE_MATCH (DNS packet evidence, HTTP stream evidence).
 run_engine_case flow_timeout
 run_engine_case app_state
+# P1 #11: reverse-ACK app-layer STATE_MATCH.  The HTTP request is parsed while a
+# server ACK (to_client packet) advances the client stream; the verifier
+# requires the alert to land on that wire to_client packet and still store the
+# inspected to_server request stream with match_type=state.  If the alert lands
+# elsewhere this case fails (no silent pass): the path is not covered.
+# This case runs after the uploader fault-injection evidence so a placement
+# regression in the reverse-ACK fixture does not hide the uploader results;
+# it is still a hard gate that fails the whole run.
 # P1 #6: to_client direction must use the server stream and report to_client.
 run_engine_case to_client
 # P1 #9: non TCP/UDP hit must be no_payload with no object, even with bytes.
@@ -533,6 +595,135 @@ run_engine_case stress_workers \
     --suricata-arg --runmode --suricata-arg autofp \
     --suricata-arg --set --suricata-arg threading.detect-thread-ratio=2
 run_engine_case negative
+
+section "Fault injection: EVIDENCE_STREAM_MAX_BYTES above the 16 MiB hard cap is rejected"
+cap_reject_dir="$OUT/cap-limit-reject"
+rm -rf "$cap_reject_dir"
+mkdir -p "$cap_reject_dir/spool" "$cap_reject_dir/logs"
+chmod -R 0777 "$cap_reject_dir"
+cap_reject_rc=0
+if timeout 120 docker run --rm --network none \
+    -v "$FIXTURES:/fixtures:ro" \
+    -v "$cap_reject_dir/spool:/spool" \
+    -v "$cap_reject_dir/logs:/var/log/suricata" \
+    -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
+    -e S3_BUCKET="$BUCKET" -e S3_PREFIX="$PREFIX" \
+    -e EVIDENCE_STREAM_MAX_BYTES=16777217 \
+    "$ENGINE_IMAGE" -r /fixtures/negative.pcap \
+    -S /fixtures/rules.rules \
+    -l /var/log/suricata \
+    >"$cap_reject_dir/stdout.log" 2>"$cap_reject_dir/stderr.log"; then
+    cap_reject_rc=0
+else
+    cap_reject_rc=$?
+fi
+cat "$cap_reject_dir/stdout.log" "$cap_reject_dir/stderr.log"
+[ "$cap_reject_rc" -ne 0 ] || fail \
+    "engine started with EVIDENCE_STREAM_MAX_BYTES=16777217; the 16 MiB hard cap is ignored"
+assert_file_contains "$cap_reject_dir/stderr.log" "must be <= 16777216" \
+    "rejection does not identify the 16 MiB EVIDENCE_STREAM_MAX_BYTES bound"
+printf 'stream cap rejection exit code: %s\n' "$cap_reject_rc"
+
+section "Boundary: EVIDENCE_STREAM_MAX_BYTES=16777216 (exactly 16 MiB) is accepted"
+cap_ok_dir="$OUT/cap-limit-boundary"
+rm -rf "$cap_ok_dir"
+mkdir -p "$cap_ok_dir/spool" "$cap_ok_dir/logs"
+chmod -R 0777 "$cap_ok_dir"
+cap_ok_rc=0
+if timeout 300 docker run --rm --network none \
+    -v "$FIXTURES:/fixtures:ro" \
+    -v "$cap_ok_dir/spool:/spool" \
+    -v "$cap_ok_dir/logs:/var/log/suricata" \
+    -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
+    -e S3_BUCKET="$BUCKET" -e S3_PREFIX="$PREFIX" \
+    -e EVIDENCE_STREAM_MAX_BYTES=16777216 \
+    "$ENGINE_IMAGE" -r /fixtures/negative.pcap \
+    -S /fixtures/rules.rules \
+    -l /var/log/suricata \
+    >"$cap_ok_dir/stdout.log" 2>"$cap_ok_dir/stderr.log"; then
+    cap_ok_rc=0
+else
+    cap_ok_rc=$?
+fi
+cat "$cap_ok_dir/stdout.log" "$cap_ok_dir/stderr.log"
+[ "$cap_ok_rc" -eq 0 ] || fail \
+    "engine rejected EVIDENCE_STREAM_MAX_BYTES=16777216, the documented hard maximum"
+printf 'stream cap boundary: 16 MiB accepted\n'
+
+section "Fault injection: crash-left payload .tmp-* cleanup preserves non-owned files"
+temp_dir="$OUT/temp-cleanup"
+rm -rf "$temp_dir"
+mkdir -p "$temp_dir/spool/payloads" "$temp_dir/logs"
+chmod -R 0777 "$temp_dir"
+printf '%s' 'stale-own-temp' > "$temp_dir/spool/payloads/.tmp-999-1"
+printf '%s' 'other-tool-temp' > "$temp_dir/spool/payloads/.tmp-abc-1"
+printf '%s' 'unrelated-file' > "$temp_dir/spool/payloads/keep.bin"
+valid_content='preserved-content-addressed-object'
+valid_sha="$(printf '%s' "$valid_content" | sha256sum | awk '{print $1}')"
+printf '%s' "$valid_content" > "$temp_dir/spool/payloads/$valid_sha"
+temp_rc=0
+if timeout 300 docker run --rm --network none \
+    -v "$FIXTURES:/fixtures:ro" \
+    -v "$temp_dir/spool:/spool" \
+    -v "$temp_dir/logs:/var/log/suricata" \
+    -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
+    -e S3_BUCKET="$BUCKET" -e S3_PREFIX="$PREFIX" \
+    "$ENGINE_IMAGE" -r /fixtures/negative.pcap \
+    -S /fixtures/rules.rules \
+    -l /var/log/suricata \
+    >"$temp_dir/stdout.log" 2>"$temp_dir/stderr.log"; then
+    temp_rc=0
+else
+    temp_rc=$?
+fi
+cat "$temp_dir/stdout.log" "$temp_dir/stderr.log"
+[ "$temp_rc" -eq 0 ] || fail "engine failed while cleaning stale payload temp files (exit $temp_rc)"
+sudo chmod -R a+rX "$temp_dir/spool" "$temp_dir/logs"
+python3 tests/verify_temp_cleanup.py \
+    --spool "$temp_dir/spool" \
+    --removed .tmp-999-1 \
+    --preserved .tmp-abc-1 \
+    --preserved keep.bin \
+    --preserved "$valid_sha"
+
+section "Fault injection: large alerts.jsonl startup is block-bounded and preserves history"
+large_dir="$OUT/large-alert-tail"
+rm -rf "$large_dir"
+mkdir -p "$large_dir/spool/payloads" "$large_dir/logs" "$large_dir/seed"
+chmod -R 0777 "$large_dir"
+python3 tests/make_large_alerts.py \
+    --out "$large_dir/seed/expected.jsonl" \
+    --complete-count 200000
+python3 tests/make_large_alerts.py \
+    --out "$large_dir/spool/alerts.jsonl" \
+    --complete-count 200000 --partial
+large_bytes="$(stat -c %s "$large_dir/spool/alerts.jsonl")"
+[ "$large_bytes" -gt 10485760 ] || fail \
+    "large alerts fixture is only ${large_bytes} bytes; it must exceed 10 MiB to exercise a bounded startup scan"
+chmod 0666 "$large_dir/spool/alerts.jsonl"
+large_rc=0
+if timeout 300 docker run --rm --network none \
+    -v "$FIXTURES:/fixtures:ro" \
+    -v "$large_dir/spool:/spool" \
+    -v "$large_dir/logs:/var/log/suricata" \
+    -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
+    -e S3_BUCKET="$BUCKET" -e S3_PREFIX="$PREFIX" \
+    "$ENGINE_IMAGE" -r /fixtures/negative.pcap \
+    -S /fixtures/rules.rules \
+    -l /var/log/suricata \
+    >"$large_dir/stdout.log" 2>"$large_dir/stderr.log"; then
+    large_rc=0
+else
+    large_rc=$?
+fi
+cat "$large_dir/stdout.log" "$large_dir/stderr.log"
+[ "$large_rc" -eq 0 ] || fail \
+    "engine failed while cleaning a large alerts.jsonl tail (exit $large_rc); startup read is not bounded"
+sudo chmod -R a+rX "$large_dir/spool" "$large_dir/logs"
+python3 tests/verify_tail_cleanup.py \
+    --spool "$large_dir/spool" \
+    --expected-complete "$large_dir/seed/expected.jsonl"
+printf 'large alerts startup: %s bytes scanned in bounded blocks, complete history preserved\n' "$large_bytes"
 
 # Deployment-side retention is a prerequisite, not something this CI performs:
 # spool files, upload_state.jsonl and MinIO objects are never pruned here.
@@ -832,6 +1023,11 @@ wait_state_condition() {
     local condition="$2"
     local timeout_s="$3"
     local spool="${4:-$BASIC_SPOOL}"
+    if [ "$#" -ge 4 ]; then
+        shift 4
+    else
+        shift "$#"
+    fi
     docker run --rm --network none \
         -v "$REPO_ROOT/tests:/tests:ro" \
         -v "$spool:/spool:ro" \
@@ -841,7 +1037,34 @@ wait_state_condition() {
         --state /state/upload_state.jsonl \
         --alerts /spool/alerts.jsonl \
         --failures /state/failures.log \
-        --condition "$condition" --timeout "$timeout_s"
+        --condition "$condition" --timeout "$timeout_s" "$@"
+}
+
+wait_state_settled() {
+    local state="$1"
+    local quiet="$2"
+    local timeout_s="$3"
+    docker run --rm --network none \
+        -v "$REPO_ROOT/tests:/tests:ro" \
+        -v "$state:/state:ro" \
+        --entrypoint python3 "$UPLOADER_IMAGE" \
+        /tests/wait_state_settled.py \
+        --state /state/upload_state.jsonl \
+        --quiet-seconds "$quiet" --timeout "$timeout_s"
+}
+
+verify_scanner_offset_file() {
+    local state="$1"
+    local spool="$2"
+    docker run --rm --network none \
+        -v "$REPO_ROOT/tests:/tests:ro" \
+        -v "$state:/state:ro" \
+        -v "$spool:/spool:ro" \
+        --entrypoint python3 "$UPLOADER_IMAGE" \
+        /tests/verify_scanner_offset.py \
+        --state-dir /state \
+        --alerts /spool/alerts.jsonl \
+        --container-alerts /spool/alerts.jsonl --expect eof
 }
 
 run_uploader() {
@@ -873,6 +1096,7 @@ run_uploader() {
         -e CHECK_REMOTE="$check_remote" -e DELETE_AFTER_UPLOAD="$delete_after" \
         -e POLL_INTERVAL=1 -e UPLOAD_BASE_BACKOFF=1 -e UPLOAD_MAX_BACKOFF=2 \
         -e UPLOAD_MAX_ATTEMPTS="$max_attempts" -e LOG_LEVEL=INFO \
+        "${RUN_UPLOADER_EXTRA_ENV[@]}" \
         "$UPLOADER_IMAGE" >/dev/null; then
         fail "failed to start uploader container $name"
     fi
@@ -889,13 +1113,13 @@ verify_upload_phase pending "$BASIC_SPOOL" "$STATE_DOWN" "$BUCKET" "$PREFIX"
 printf 'uploader-down log (tail):\n'
 dump_docker_logs_tail "$UP_DOWN" 20
 
-section "Recovery: start MinIO and wait for automatic catch-up"
-# Pause the uploader while MinIO starts and the bucket is ensured. This keeps
-# the same retrying process (no restart) but avoids a race where a transient
-# NoSuchBucket during MinIO startup would be classified as permanent.
-if ! docker pause "$UP_DOWN" >/dev/null; then
-    fail "could not pause the uploader while MinIO restarts"
-fi
+section "Recovery: start MinIO and wait for automatic catch-up (no pause, no restart)"
+# The same uploader process keeps retrying while MinIO starts.  A bucket that is
+# still missing during startup is a transient NoSuchBucket, not a permanent
+# failure, so no docker pause/unpause workaround is used here.  The container's
+# StartedAt is captured to prove it was not restarted.
+up_down_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$UP_DOWN")"
+[ -n "$up_down_started_before" ] || fail "could not read the uploader start time before recovery"
 add_container "$MINIO_NAME"
 if ! docker run -d --name "$MINIO_NAME" --network host \
     -e MINIO_ROOT_USER="$ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$SECRET_KEY" \
@@ -917,13 +1141,13 @@ if [ "$minio_ready" -ne 1 ]; then
     fail "MinIO did not become ready after restart within 90s"
 fi
 minio_admin ensure-bucket --bucket "$BUCKET"
-if ! docker unpause "$UP_DOWN" >/dev/null; then
-    fail "could not resume the uploader after MinIO recovery"
-fi
 wait_state_condition "$STATE_DOWN" uploaded-all 240
 verify_upload_phase uploaded "$BASIC_SPOOL" "$STATE_DOWN" "$BUCKET" "$PREFIX" \
     --snapshot-out "/out/objects-after-recovery.json"
 assert_container_running "$UP_DOWN"
+up_down_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$UP_DOWN")"
+[ "$up_down_started_before" = "$up_down_started_after" ] || fail \
+    "recovery restarted the uploader container; the same process must retry and catch up"
 if ! docker logs "$UP_DOWN" >"$OUT/uploader-recovery.log" 2>&1; then
     echo "warning: could not read recovery uploader logs" >&2
 fi
@@ -973,6 +1197,218 @@ assert_container_running "$UP_LOST"
 stop_container "$UP_LOST"
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+section "Bounded queues: MinIO down, tiny limits, more alerts than the bounds"
+# The queue-bounds unit test proves the exact pending/queued rejection and
+# scanner offset.  This integration case proves the same tiny limits still
+# catch up without losing a line and without creating duplicate object
+# versions after MinIO recovers.
+QUEUE_BUCKET="${BUCKET}-queue"
+QUEUE_PREFIX="queue/"
+QUEUE_SPOOL="$OUT/spool-queue-bounded"
+rm -rf "$QUEUE_SPOOL"
+mkdir -p "$QUEUE_SPOOL"
+chmod -R 0777 "$QUEUE_SPOOL"
+python3 tests/make_uploader_spool.py \
+    --out "$QUEUE_SPOOL" \
+    --bucket "$QUEUE_BUCKET" --prefix "$QUEUE_PREFIX" \
+    --count 8 --repeat-first 2
+chmod -R a+rX "$QUEUE_SPOOL"
+QUEUE_DISTINCT="$(find "$QUEUE_SPOOL/payloads" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+[ "$QUEUE_DISTINCT" -ge 2 ] || fail "bounded-queue spool has fewer than 2 distinct payloads"
+minio_admin ensure-bucket --bucket "$QUEUE_BUCKET"
+
+stop_container "$MINIO_NAME"
+STATE_QUEUE="$OUT/uploader-state-queue-bounded"
+UP_QUEUE="${CONTAINER_PREFIX}-uploader-queue"
+RUN_UPLOADER_EXTRA_ENV=(
+    -e UPLOAD_MAX_PENDING_JOBS=2
+    -e UPLOAD_MAX_QUEUED_EVENTS=3
+    -e UPLOAD_VERIFIED_BUFFER=2
+    -e UPLOAD_STATE_BUFFER=2
+    -e UPLOAD_STATE_SCAN_WINDOW=4096
+)
+run_uploader "$UP_QUEUE" "$QUEUE_SPOOL" "$STATE_QUEUE" "$SECRET_KEY" 0 1 \
+    "$QUEUE_BUCKET" "$QUEUE_PREFIX"
+RUN_UPLOADER_EXTRA_ENV=()
+add_container "$UP_QUEUE"
+queue_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$UP_QUEUE")"
+[ -n "$queue_started_before" ] || fail "could not read the bounded-queue uploader start time"
+# Wait until the first two payload jobs are retrying and the retry set has been
+# stable for 8s at exactly two distinct payloads.  An unbounded implementation
+# would advance to the remaining payloads and never satisfy max=2.
+wait_state_condition "$STATE_QUEUE" retry-bound 180 "$QUEUE_SPOOL" \
+    --min-distinct-payloads 2 --max-distinct-payloads 2 --settle-seconds 8
+assert_container_running "$UP_QUEUE"
+if [ -f "$STATE_QUEUE/upload_state.jsonl" ] && \
+    sudo grep -Eq '"state":"(uploaded|failed)"' "$STATE_QUEUE/upload_state.jsonl"; then
+    sudo cat "$STATE_QUEUE/upload_state.jsonl" >&2
+    fail "bounded-queue uploader claimed uploaded/failed while MinIO was down"
+fi
+printf 'bounded queue: scanner held at the accepted set; no offset loss reported yet\n'
+
+section "Recovery: bounded queues drain and every remaining alert is uploaded"
+add_container "$MINIO_NAME"
+if ! docker run -d --name "$MINIO_NAME" --network host \
+    -e MINIO_ROOT_USER="$ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$SECRET_KEY" \
+    -e MINIO_ACCESS_KEY="$ACCESS_KEY" -e MINIO_SECRET_KEY="$SECRET_KEY" \
+    -v "$OUT/minio-data:/bitnami/minio/data" \
+    "$MINIO_IMAGE" >/dev/null; then
+    fail "failed to restart MinIO for the bounded-queue recovery"
+fi
+minio_ready=0
+for _ in $(seq 1 90); do
+    if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; then
+        minio_ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$minio_ready" -ne 1 ]; then
+    dump_docker_logs "$MINIO_NAME"
+    fail "MinIO did not become ready for the bounded-queue recovery within 90s"
+fi
+minio_admin ensure-bucket --bucket "$QUEUE_BUCKET"
+wait_state_condition "$STATE_QUEUE" uploaded-all 300 "$QUEUE_SPOOL"
+verify_upload_phase uploaded "$QUEUE_SPOOL" "$STATE_QUEUE" "$QUEUE_BUCKET" "$QUEUE_PREFIX" \
+    --require-single-uploaded-row \
+    --snapshot-out "/out/objects-after-queue-recovery.json"
+minio_admin watch-snapshot --bucket "$QUEUE_BUCKET" --prefix "$QUEUE_PREFIX" \
+    --snapshot /out/objects-after-queue-recovery.json --duration 15 --interval 1
+verify_upload_phase uploaded "$QUEUE_SPOOL" "$STATE_QUEUE" "$QUEUE_BUCKET" "$QUEUE_PREFIX" \
+    --require-single-uploaded-row \
+    --snapshot-compare "/out/objects-after-queue-recovery.json"
+wait_state_settled "$STATE_QUEUE" 2 60
+verify_scanner_offset_file "$STATE_QUEUE" "$QUEUE_SPOOL"
+assert_container_running "$UP_QUEUE"
+queue_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$UP_QUEUE")"
+[ "$queue_started_before" = "$queue_started_after" ] || fail \
+    "bounded-queue recovery restarted the uploader; the same process must drain the backlog"
+dump_docker_logs_tail "$UP_QUEUE" 30
+stop_container "$UP_QUEUE"
+printf 'bounded queue: all alerts uploaded, one state row each, object versions unchanged\n'
+
+section "NoSuchBucket: uploader starts before the bucket exists and catches up without restart"
+LATE_BUCKET="${BUCKET}-late"
+LATE_PREFIX="late/"
+LATE_SPOOL="$OUT/spool-late-bucket"
+rm -rf "$LATE_SPOOL"
+mkdir -p "$LATE_SPOOL"
+chmod -R 0777 "$LATE_SPOOL"
+python3 tests/make_uploader_spool.py \
+    --out "$LATE_SPOOL" \
+    --bucket "$LATE_BUCKET" --prefix "$LATE_PREFIX" \
+    --count 4
+chmod -R a+rX "$LATE_SPOOL"
+[ "$(minio_admin bucket-exists --bucket "$LATE_BUCKET")" = "absent" ] || fail \
+    "late-bucket probe requires the bucket to be absent before the uploader starts"
+STATE_LATE="$OUT/uploader-state-late-bucket"
+UP_LATE="${CONTAINER_PREFIX}-uploader-late-bucket"
+run_uploader "$UP_LATE" "$LATE_SPOOL" "$STATE_LATE" "$SECRET_KEY" 0 1 \
+    "$LATE_BUCKET" "$LATE_PREFIX"
+add_container "$UP_LATE"
+late_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$UP_LATE")"
+[ -n "$late_started_before" ] || fail "could not read the late-bucket uploader start time"
+# NoSuchBucket must be visible as a retry, and no event may be permanently
+# failed before the bucket is created.
+wait_state_condition "$STATE_LATE" failure-pattern 180 "$LATE_SPOOL" \
+    --failure-pattern NoSuchBucket
+assert_container_running "$UP_LATE"
+if [ -f "$STATE_LATE/upload_state.jsonl" ] && \
+    sudo grep -Eq '"state":"failed"' "$STATE_LATE/upload_state.jsonl"; then
+    sudo cat "$STATE_LATE/upload_state.jsonl" >&2
+    fail "NoSuchBucket permanently failed an event instead of retrying"
+fi
+printf 'NoSuchBucket observed as a retry (not a permanent failure); creating the bucket now\n'
+minio_admin ensure-bucket --bucket "$LATE_BUCKET"
+wait_state_condition "$STATE_LATE" uploaded-all 240 "$LATE_SPOOL"
+verify_upload_phase uploaded "$LATE_SPOOL" "$STATE_LATE" "$LATE_BUCKET" "$LATE_PREFIX" \
+    --require-single-uploaded-row
+wait_state_settled "$STATE_LATE" 2 60
+verify_scanner_offset_file "$STATE_LATE" "$LATE_SPOOL"
+assert_container_running "$UP_LATE"
+late_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$UP_LATE")"
+[ "$late_started_before" = "$late_started_after" ] || fail \
+    "late-bucket recovery restarted the uploader; bucket creation must recover the same process"
+dump_docker_logs_tail "$UP_LATE" 30
+stop_container "$UP_LATE"
+printf 'NoSuchBucket: bucket created after startup, same uploader caught up automatically\n'
+
+section "Restart idempotency: small state window must not duplicate state rows or objects"
+RESTART_BUCKET="${BUCKET}-state-restart"
+RESTART_PREFIX="restart/"
+RESTART_SPOOL="$OUT/spool-state-restart"
+rm -rf "$RESTART_SPOOL"
+mkdir -p "$RESTART_SPOOL"
+chmod -R 0777 "$RESTART_SPOOL"
+python3 tests/make_uploader_spool.py \
+    --out "$RESTART_SPOOL" \
+    --bucket "$RESTART_BUCKET" --prefix "$RESTART_PREFIX" \
+    --count 60 --payload-size 64
+chmod -R a+rX "$RESTART_SPOOL"
+RESTART_EVENTS="$(grep -c . "$RESTART_SPOOL/alerts.jsonl")"
+minio_admin ensure-bucket --bucket "$RESTART_BUCKET"
+STATE_RESTART="$OUT/uploader-state-restart-window"
+UP_RESTART_A="${CONTAINER_PREFIX}-uploader-restart-window-a"
+RUN_UPLOADER_EXTRA_ENV=(
+    -e UPLOAD_STATE_BUFFER=2
+    -e UPLOAD_STATE_SCAN_WINDOW=4096
+)
+run_uploader "$UP_RESTART_A" "$RESTART_SPOOL" "$STATE_RESTART" "$SECRET_KEY" 0 1 \
+    "$RESTART_BUCKET" "$RESTART_PREFIX"
+RUN_UPLOADER_EXTRA_ENV=()
+add_container "$UP_RESTART_A"
+wait_state_condition "$STATE_RESTART" uploaded-all 300 "$RESTART_SPOOL"
+verify_upload_phase uploaded "$RESTART_SPOOL" "$STATE_RESTART" "$RESTART_BUCKET" "$RESTART_PREFIX" \
+    --require-single-uploaded-row \
+    --snapshot-out "/out/objects-after-state-restart.json"
+wait_state_settled "$STATE_RESTART" 2 60
+verify_scanner_offset_file "$STATE_RESTART" "$RESTART_SPOOL"
+state_rows_before="$(sudo awk 'NF { n++ } END { print n + 0 }' "$STATE_RESTART/upload_state.jsonl")"
+state_bytes_before="$(sudo stat -c %s "$STATE_RESTART/upload_state.jsonl")"
+[ "$state_rows_before" -eq "$RESTART_EVENTS" ] || fail \
+    "first uploader run wrote $state_rows_before state rows for $RESTART_EVENTS events"
+[ "$state_bytes_before" -gt 4096 ] || fail \
+    "state file is only $state_bytes_before bytes; it must exceed the 4096-byte replay window"
+printf 'restart baseline: %s events, %s state rows, %s state bytes\n' \
+    "$RESTART_EVENTS" "$state_rows_before" "$state_bytes_before"
+stop_container "$UP_RESTART_A"
+
+UP_RESTART_B="${CONTAINER_PREFIX}-uploader-restart-window-b"
+RUN_UPLOADER_EXTRA_ENV=(
+    -e UPLOAD_STATE_BUFFER=2
+    -e UPLOAD_STATE_SCAN_WINDOW=4096
+)
+run_uploader "$UP_RESTART_B" "$RESTART_SPOOL" "$STATE_RESTART" "$SECRET_KEY" 0 0 \
+    "$RESTART_BUCKET" "$RESTART_PREFIX"
+RUN_UPLOADER_EXTRA_ENV=()
+add_container "$UP_RESTART_B"
+restart_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$UP_RESTART_B")"
+[ -n "$restart_started_before" ] || fail "could not read the restart uploader start time"
+wait_state_settled "$STATE_RESTART" 5 90
+if ! docker logs "$UP_RESTART_B" >"$OUT/uploader-restart.log" 2>&1; then
+    echo "warning: could not read restart uploader logs" >&2
+fi
+grep -Fq "started endpoint=" "$OUT/uploader-restart.log" || fail \
+    "restart uploader never logged startup; state settle cannot be trusted"
+state_rows_after="$(sudo awk 'NF { n++ } END { print n + 0 }' "$STATE_RESTART/upload_state.jsonl")"
+[ "$state_rows_after" -eq "$state_rows_before" ] || fail \
+    "restart appended duplicate state rows: before=$state_rows_before after=$state_rows_after"
+verify_scanner_offset_file "$STATE_RESTART" "$RESTART_SPOOL"
+verify_upload_phase uploaded "$RESTART_SPOOL" "$STATE_RESTART" "$RESTART_BUCKET" "$RESTART_PREFIX" \
+    --require-single-uploaded-row \
+    --snapshot-compare "/out/objects-after-state-restart.json"
+minio_admin watch-snapshot --bucket "$RESTART_BUCKET" --prefix "$RESTART_PREFIX" \
+    --snapshot /out/objects-after-state-restart.json --duration 15 --interval 1
+assert_container_running "$UP_RESTART_B"
+restart_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$UP_RESTART_B")"
+[ "$restart_started_before" = "$restart_started_after" ] || fail \
+    "restart-idempotency uploader container restarted unexpectedly"
+dump_docker_logs_tail "$UP_RESTART_B" 30
+stop_container "$UP_RESTART_B"
+printf 'restart idempotency: %s rows before/after, object versions unchanged\n' \
+    "$state_rows_before"
+
 section "Remote content verification: missing/mismatched HEAD sha256 is not trusted"
 # Build a second engine spool against its own bucket/prefix so tampering cannot
 # disturb the recovery/idempotency snapshots above.  Four payloads are
@@ -1141,6 +1577,12 @@ ALERTS_SHA_AFTER="$(sha256sum "$BASIC_ALERTS" | awk '{print $1}')"
 printf 'alerts.jsonl sha256 after uploader: %s\n' "$ALERTS_SHA_AFTER"
 [ "$ALERTS_SHA_BEFORE" = "$ALERTS_SHA_AFTER" ] || fail \
     "uploader modified alerts.jsonl; alert rows must be immutable"
+
+# ---------------------------------------------------------------------------
+# Reverse-ACK STATE_MATCH evidence (P1 #11).  Kept after the uploader fault
+# injection so its evidence is produced even if this engine-placement case
+# fails; it is still a required gate (non-zero exit stops the run).
+run_engine_case ack_state
 
 # ---------------------------------------------------------------------------
 section "Evidence summary"

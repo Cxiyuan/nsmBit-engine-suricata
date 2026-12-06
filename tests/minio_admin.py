@@ -135,11 +135,26 @@ def main(argv: list[str]) -> int:
     exists.add_argument("--bucket", required=True)
     exists.add_argument("--key", required=True)
 
+    bucket = sub.add_parser("bucket-exists")
+    bucket.add_argument("--bucket", required=True)
+
     args = parser.parse_args(argv[1:])
     s3 = client()
 
     if args.command == "ensure-bucket":
         ensure_bucket(s3, args.bucket)
+        return 0
+
+    if args.command == "bucket-exists":
+        try:
+            s3.head_bucket(Bucket=args.bucket)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code in {"404", "NoSuchBucket", "NotFound"}:
+                print("absent")
+                return 0
+            raise
+        print("present")
         return 0
 
     if args.command == "snapshot":

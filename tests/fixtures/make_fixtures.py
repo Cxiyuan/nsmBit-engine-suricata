@@ -15,6 +15,17 @@ Scenarios (one pcap per scenario):
              base, not a single packet and not an arrival-order concatenation.
   stream_limit  One TCP stream larger than the configured stream-evidence cap;
              the alert must store a truncated prefix and set payload_truncated.
+             token-in-prefix: the match token is before the cap, so the retained
+             prefix still contains it (the rule matched inside the stored bytes).
+  stream_limit_after_cap  Same cap, but the match token is AFTER the cap.  The
+             evidence must still be truncated at the cap and must NOT contain
+             the token; stream evidence is a window, not a guarantee that the
+             matched token is present.
+  ack_state  HTTP request acknowledged by a server ACK (to_client packet).  In
+             IDS mode the app-layer request can be parsed while that ACK
+             advances the client stream, so the alert packet direction is
+             to_client while the rule inspected the to_server stream.  The
+             evidence must be the request (to_server), never the response.
   flow_timeout  Short TCP flow with a permanent gap: only the flow-timeout
              pseudo packet can inspect the token-bearing tail, so pkt_src must
              be "stream (flow timeout)", pcap_cnt must be 0, and the evidence
@@ -41,6 +52,14 @@ Evidence contract (D-074):
     deterministic 2560-byte chunk size, short flows are inspected on the
     flow-timeout pseudo packet at pcap end; that is the expected placement and
     the verifier asserts the pseudo-packet fields there, not a packet payload.
+  * Stream evidence is a capped window, not a guarantee that the matched token
+    is inside the stored bytes.  stream_limit puts the token inside the retained
+    prefix; stream_limit_after_cap puts it beyond the cap and requires the
+    evidence to omit it while still reporting payload_truncated=true.
+  * An HTTP request can be parsed while a server ACK (to_client packet)
+    advances the acknowledged client stream.  ack_state exercises exactly that
+    reverse-direction packet placement and requires the evidence to remain the
+    inspected to_server request stream (never the response).
   * A pure SYN hit has neither stream nor packet payload, so it must be
     payload_source=none / upload_status=no_payload.
   * Non TCP/UDP hits (ICMP) are explicitly no_payload even when the packet
@@ -98,11 +117,13 @@ SID_OOO = 1000108
 SID_RETX = 1000109
 SID_STRESS = 1000110
 SID_STREAM_LIMIT = 1000111
+SID_STREAM_LIMIT_AFTER_CAP = 1000112
 SID_FLOW_TIMEOUT = 1000120
 SID_DNS_STATE = 1000121
 SID_HTTP_STATE = 1000122
 SID_TO_CLIENT = 1000123
 SID_ICMP = 1000124
+SID_ACK_STATE = 1000125
 
 # Application payloads. Every marker is unique per scenario so a stray match
 # is immediately visible.
@@ -134,6 +155,34 @@ PAYLOAD_STREAM_LIMIT = (
 )
 if len(PAYLOAD_STREAM_LIMIT) != STREAM_LIMIT_STREAM_SIZE:
     raise RuntimeError("stream-limit fixture payload has the wrong size")
+
+# Second cap fixture: the match token is intentionally placed AFTER the cap.
+# The rule still matches (detection reads the full stream), but the stored
+# stream-window evidence is the capped prefix and must not contain the token.
+# This is the oracle for "stream evidence does not always locate the hit token".
+STREAM_LIMIT_AFTER_CAP_PORT = 10015
+STREAM_LIMIT_AFTER_CAP_BYTES = 512
+STREAM_LIMIT_AFTER_CAP_STREAM_SIZE = 1024
+STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET = 700
+PAYLOAD_STREAM_LIMIT_AFTER_CAP_TOKEN = b"LIMIT_AFTER_CAP_TOKEN"
+PAYLOAD_STREAM_LIMIT_AFTER_CAP = (
+    b"L" * STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET
+    + PAYLOAD_STREAM_LIMIT_AFTER_CAP_TOKEN
+    + b"M"
+    * (
+        STREAM_LIMIT_AFTER_CAP_STREAM_SIZE
+        - STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET
+        - len(PAYLOAD_STREAM_LIMIT_AFTER_CAP_TOKEN)
+    )
+)
+if len(PAYLOAD_STREAM_LIMIT_AFTER_CAP) != STREAM_LIMIT_AFTER_CAP_STREAM_SIZE:
+    raise RuntimeError("stream-limit-after-cap fixture payload has the wrong size")
+if STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET < STREAM_LIMIT_AFTER_CAP_BYTES:
+    raise RuntimeError("after-cap token must start at or beyond the configured cap")
+if PAYLOAD_STREAM_LIMIT_AFTER_CAP_TOKEN in PAYLOAD_STREAM_LIMIT_AFTER_CAP[
+    :STREAM_LIMIT_AFTER_CAP_BYTES
+]:
+    raise RuntimeError("after-cap token must not be inside the retained prefix")
 
 # --- flow-timeout pseudo-packet fixture ------------------------------------
 # A short to-server flow (well below the 2560-byte chunk size) whose tail sits
@@ -169,6 +218,32 @@ PAYLOAD_HTTP_STATE = (
 )
 if b"/nsmbit-state-token" not in PAYLOAD_HTTP_STATE:
     raise RuntimeError("HTTP state fixture must contain the rule token")
+
+# --- reverse-ACK app-layer state fixture -----------------------------------
+# The HTTP request is acknowledged by a server ACK (a to_client packet).  The
+# app-layer parser can make progress on that ACK, so the alert packet is
+# to_client while the rule inspected the to_server request stream.  A response
+# with a distinct token is also present so the oracle can prove the evidence is
+# the request, not the response bytes.
+ACK_STATE_SPORT = 40032
+ACK_STATE_DPORT = HTTP_STATE_DPORT
+PAYLOAD_HTTP_ACK_STATE = (
+    b"PUT /nsmbit-ack-state-token HTTP/1.1\r\n"
+    b"Host: state.example.test\r\n"
+    b"User-Agent: nsmbit-ci\r\n"
+    b"Content-Length: 0\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+)
+if b"/nsmbit-ack-state-token" not in PAYLOAD_HTTP_ACK_STATE:
+    raise RuntimeError("reverse-ACK HTTP fixture must contain its own rule token")
+if b"/nsmbit-state-token" in PAYLOAD_HTTP_ACK_STATE:
+    raise RuntimeError("reverse-ACK request must not match the app_state HTTP rule")
+PAYLOAD_ACK_STATE_RESPONSE = (
+    b"NSMBIT-SUR|ACK_STATE_RESPONSE_TOKEN|server-response-not-evidence|" + b"v" * 8
+)
+if b"ACK_STATE_RESPONSE_TOKEN" in PAYLOAD_HTTP_ACK_STATE:
+    raise RuntimeError("reverse-ACK response token must not appear in the request")
 
 # --- to-client direction fixture ------------------------------------------
 TO_CLIENT_DPORT = 10014
@@ -500,6 +575,9 @@ def rules_text() -> str:
             'alert tcp any any -> any 10013 (msg:"NSMBIT SUR STREAM LIMIT"; '
             'flow:to_server,established; content:"LIMIT_TRUNC_TOKEN"; sid:1000111; rev:1; '
             "classtype:misc-activity;)",
+            'alert tcp any any -> any 10015 (msg:"NSMBIT SUR STREAM LIMIT AFTER CAP"; '
+            'flow:to_server,established; content:"LIMIT_AFTER_CAP_TOKEN"; sid:1000112; '
+            "rev:1; classtype:misc-activity;)",
             'alert tcp any any -> any 10020 (msg:"NSMBIT SUR FLOW TIMEOUT"; '
             'flow:to_server,established; content:"FLOW_TIMEOUT_TOKEN"; sid:1000120; rev:1; '
             "classtype:misc-activity;)",
@@ -509,6 +587,10 @@ def rules_text() -> str:
             'alert http any any -> any any (msg:"NSMBIT SUR HTTP STATE"; '
             'flow:to_server,established; http.method; content:"PUT"; '
             'http.uri; content:"/nsmbit-state-token"; sid:1000122; rev:1; '
+            "classtype:misc-activity;)",
+            'alert http any any -> any any (msg:"NSMBIT SUR ACK STATE"; '
+            'flow:to_server,established; http.method; content:"PUT"; '
+            'http.uri; content:"/nsmbit-ack-state-token"; sid:1000125; rev:1; '
             "classtype:misc-activity;)",
             'alert tcp any 10014 -> any any (msg:"NSMBIT SUR TO CLIENT"; '
             'flow:to_client,established; content:"TO_CLIENT_TOKEN"; sid:1000123; rev:1; '
@@ -608,6 +690,12 @@ def main(argv: list[str]) -> int:
         # the prefix from the stream base and payload_truncated must be true.
         "stream_limit_prefix": payload_entry(PAYLOAD_STREAM_LIMIT[:STREAM_LIMIT_BYTES]),
         "stream_limit_full": payload_entry(PAYLOAD_STREAM_LIMIT),
+        # Token-after-cap fixture: the rule matches the token, but the stored
+        # evidence is the capped prefix and must not contain it.
+        "stream_limit_after_cap_prefix": payload_entry(
+            PAYLOAD_STREAM_LIMIT_AFTER_CAP[:STREAM_LIMIT_AFTER_CAP_BYTES]
+        ),
+        "stream_limit_after_cap_full": payload_entry(PAYLOAD_STREAM_LIMIT_AFTER_CAP),
         # Flow-timeout evidence: seg1 + "[N bytes missing]" + seg2.
         "flow_timeout_seg1": payload_entry(PAYLOAD_FLOW_TIMEOUT_SEG1),
         "flow_timeout_seg2": payload_entry(PAYLOAD_FLOW_TIMEOUT_SEG2),
@@ -615,6 +703,10 @@ def main(argv: list[str]) -> int:
         # App-layer state-match evidence (DNS packet payload, HTTP stream).
         "dns_state": payload_entry(PAYLOAD_DNS_STATE),
         "http_state": payload_entry(PAYLOAD_HTTP_STATE),
+        # Reverse-ACK state-match: request stream evidence + a response token
+        # that must never be selected as evidence.
+        "ack_state_request": payload_entry(PAYLOAD_HTTP_ACK_STATE),
+        "ack_state_response": payload_entry(PAYLOAD_ACK_STATE_RESPONSE),
         # to_client stream evidence.
         "to_client_request": payload_entry(PAYLOAD_TO_CLIENT_REQUEST),
         "to_client_response": payload_entry(PAYLOAD_TO_CLIENT_RESPONSE),
@@ -704,6 +796,23 @@ def main(argv: list[str]) -> int:
     )
     stream_limit.write(os.path.join(outdir, "stream_limit.pcap"))
 
+    # --- stream_limit_after_cap.pcap ---------------------------------------
+    # Same 1024-byte stream and 512-byte cap, but the rule token is at offset
+    # 700.  Detection still matches (it reads the whole stream); evidence is
+    # the capped prefix and must not contain the token.
+    stream_limit_after_cap = Builder()
+    seq, ack = stream_limit_after_cap.handshake(40015, STREAM_LIMIT_AFTER_CAP_PORT)
+    stream_limit_after_cap.tcp_data(
+        40015, STREAM_LIMIT_AFTER_CAP_PORT, seq, ack, PAYLOAD_STREAM_LIMIT_AFTER_CAP
+    )
+    stream_limit_after_cap.server_ack(
+        40015,
+        STREAM_LIMIT_AFTER_CAP_PORT,
+        seq + len(PAYLOAD_STREAM_LIMIT_AFTER_CAP),
+        ack,
+    )
+    stream_limit_after_cap.write(os.path.join(outdir, "stream_limit_after_cap.pcap"))
+
     # --- flow_timeout.pcap ---------------------------------------------------
     # Short (< 2560 byte) to-server flow with a permanent gap.  seg1 is ACKed,
     # the token-bearing seg2 is not contiguous and cannot be raw-inspected
@@ -750,6 +859,45 @@ def main(argv: list[str]) -> int:
     http_cseq, http_sseq = app_state.handshake(40031, HTTP_STATE_DPORT)
     app_state.tcp_data(40031, HTTP_STATE_DPORT, http_cseq, http_sseq, PAYLOAD_HTTP_STATE)
     app_state.write(os.path.join(outdir, "app_state.pcap"))
+
+    # --- ack_state.pcap ------------------------------------------------------
+    # Reverse-direction app-layer STATE_MATCH: the client request is sent but
+    # NOT acknowledged by the client packet itself; a server ACK (to_client)
+    # then advances the acknowledged client stream and the HTTP request can be
+    # parsed on that ACK packet.  A response with its own token follows so a
+    # verifier can prove the evidence is the request, not the response.
+    ack_state = Builder()
+    ack_cseq, ack_sseq = ack_state.handshake(ACK_STATE_SPORT, ACK_STATE_DPORT)
+    ack_state.tcp_data(
+        ACK_STATE_SPORT, ACK_STATE_DPORT, ack_cseq, ack_sseq, PAYLOAD_HTTP_ACK_STATE
+    )
+    ack_state.server_ack(
+        ACK_STATE_SPORT,
+        ACK_STATE_DPORT,
+        ack_cseq + len(PAYLOAD_HTTP_ACK_STATE),
+        ack_sseq,
+    )
+    ack_state.server_data(
+        ACK_STATE_SPORT,
+        ACK_STATE_DPORT,
+        ack_sseq,
+        ack_cseq + len(PAYLOAD_HTTP_ACK_STATE),
+        PAYLOAD_ACK_STATE_RESPONSE,
+    )
+    ack_state.append(
+        tcp_packet(
+            CLIENT_IP,
+            SERVER_IP,
+            ACK_STATE_SPORT,
+            ACK_STATE_DPORT,
+            ack_cseq + len(PAYLOAD_HTTP_ACK_STATE),
+            ack_sseq + len(PAYLOAD_ACK_STATE_RESPONSE),
+            ACK,
+            b"",
+            ack_state.next_ip_id(),
+        )
+    )
+    ack_state.write(os.path.join(outdir, "ack_state.pcap"))
 
     # --- to_client.pcap ------------------------------------------------------
     # Server-to-client response data, never ACKed.  The to_client pseudo packet
@@ -889,6 +1037,7 @@ def main(argv: list[str]) -> int:
                 "full_size": len(PAYLOAD_STREAM_LIMIT),
                 "token": PAYLOAD_STREAM_LIMIT_TOKEN.decode("ascii"),
                 "token_offset": STREAM_LIMIT_TOKEN_OFFSET,
+                "token_inside_cap": STREAM_LIMIT_TOKEN_OFFSET < STREAM_LIMIT_BYTES,
             },
             "expect_alerts": [
                 expected(
@@ -896,6 +1045,32 @@ def main(argv: list[str]) -> int:
                     "stream_limit_prefix",
                     40013,
                     STREAM_LIMIT_PORT,
+                    "TCP",
+                    "stream",
+                    stream_direction="to_server",
+                    truncated=True,
+                ),
+            ],
+        },
+        "stream_limit_after_cap": {
+            "pcap": "stream_limit_after_cap.pcap",
+            "stream_limit": {
+                "env": "EVIDENCE_STREAM_MAX_BYTES",
+                "limit": STREAM_LIMIT_AFTER_CAP_BYTES,
+                "full_stream": "stream_limit_after_cap_full",
+                "full_size": len(PAYLOAD_STREAM_LIMIT_AFTER_CAP),
+                "token": PAYLOAD_STREAM_LIMIT_AFTER_CAP_TOKEN.decode("ascii"),
+                "token_offset": STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET,
+                "token_inside_cap": (
+                    STREAM_LIMIT_AFTER_CAP_TOKEN_OFFSET < STREAM_LIMIT_AFTER_CAP_BYTES
+                ),
+            },
+            "expect_alerts": [
+                expected(
+                    SID_STREAM_LIMIT_AFTER_CAP,
+                    "stream_limit_after_cap_prefix",
+                    40015,
+                    STREAM_LIMIT_AFTER_CAP_PORT,
                     "TCP",
                     "stream",
                     stream_direction="to_server",
@@ -945,6 +1120,30 @@ def main(argv: list[str]) -> int:
                     "http_state",
                     40031,
                     HTTP_STATE_DPORT,
+                    "TCP",
+                    "stream",
+                    stream_direction="to_server",
+                ),
+            ],
+        },
+        "ack_state": {
+            "pcap": "ack_state.pcap",
+            "ack_state": {
+                "http_token": "/nsmbit-ack-state-token",
+                "http_method": "PUT",
+                "response_token": "ACK_STATE_RESPONSE_TOKEN",
+                "expected_packet_direction": "to_client",
+                "expected_stream_direction": "to_server",
+                "sport": ACK_STATE_SPORT,
+                "dport": ACK_STATE_DPORT,
+            },
+            "expect_alerts": [
+                expected(
+                    SID_ACK_STATE,
+                    "ack_state_request",
+                    # The alert packet is the server ACK: server:80 -> client:40032.
+                    ACK_STATE_DPORT,
+                    ACK_STATE_SPORT,
                     "TCP",
                     "stream",
                     stream_direction="to_server",
@@ -1015,9 +1214,11 @@ def main(argv: list[str]) -> int:
             "retx": SID_RETX,
             "stress": SID_STRESS,
             "stream_limit": SID_STREAM_LIMIT,
+            "stream_limit_after_cap": SID_STREAM_LIMIT_AFTER_CAP,
             "flow_timeout": SID_FLOW_TIMEOUT,
             "dns_state": SID_DNS_STATE,
             "http_state": SID_HTTP_STATE,
+            "ack_state": SID_ACK_STATE,
             "to_client": SID_TO_CLIENT,
             "icmp_no_payload": SID_ICMP,
         },

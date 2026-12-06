@@ -19,6 +19,8 @@ Assertions:
             recomputes SHA-256, so a same-size wrong object cannot pass); the
             bucket contains exactly the expected keys (no extras, no empty
             objects for no_payload alerts); alerts.jsonl still says pending.
+            With --require-single-uploaded-row every event must have exactly
+            one uploaded row (a restart must not append a duplicate).
   pending   retry state exists (pending/failed with attempts>=1), no uploaded
             state is claimed, and local spool objects are intact.
   failed    an explicit failed state with a non-empty last_error exists; no
@@ -50,6 +52,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -285,6 +288,11 @@ def main(argv: list[str]) -> int:
         type=int,
         help="failed-all/permanent-failed: maximum attempts any event may have recorded",
     )
+    parser.add_argument(
+        "--require-single-uploaded-row",
+        action="store_true",
+        help="uploaded: require exactly one uploaded row per event (restart idempotency)",
+    )
     args = parser.parse_args(argv[1:])
 
     read_json(args.manifest)  # fail early on a missing/!JSON manifest
@@ -304,6 +312,18 @@ def main(argv: list[str]) -> int:
     expected_shas = {item["payload_id"] for item in payload_alerts}
 
     if args.phase == "uploaded":
+        if args.require_single_uploaded_row:
+            uploaded_counts = Counter(
+                item["event_id"] for item in rows if item["state"] == "uploaded"
+            )
+            duplicated = {
+                event_id: count for event_id, count in uploaded_counts.items() if count != 1
+            }
+            if duplicated:
+                fail(
+                    "upload_state.jsonl has duplicate/missing uploaded rows per event "
+                    f"(restart must be idempotent): {duplicated}"
+                )
         for item in payload_alerts:
             state = last.get(item["event_id"])
             if state is None:

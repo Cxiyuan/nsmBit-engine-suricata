@@ -16,6 +16,12 @@ Conditions:
   pending-retry  nothing is claimed uploaded, every payload alert still says
                  pending, and a retry is visible either as a pending state row
                  with attempts>=1 or as a failures.log row with state=retry
+  retry-bound    no uploaded/failed state; the set of distinct payload ids with
+                 retry/failed failures.log rows stays between
+                 --min-distinct-payloads and --max-distinct-payloads for
+                 --settle-seconds (bounded queue backpressure evidence)
+  failure-pattern  at least one failures.log row contains --failure-pattern
+                 (for example NoSuchBucket)
 
 Usage:
   python3 tests/wait_state.py --state /state/upload_state.jsonl \
@@ -75,8 +81,19 @@ def read_payload_events(path: str) -> list[dict]:
     return rows
 
 
+def retry_payload_ids(failures: list[dict]) -> set[str]:
+    ids = set()
+    for item in failures:
+        if item.get("state") not in {"retry", "failed"}:
+            continue
+        payload_id = item.get("payload_id")
+        if isinstance(payload_id, str) and payload_id:
+            ids.add(payload_id)
+    return ids
+
+
 def condition_met(condition: str, rows: list[dict], alerts: list[dict],
-                  failures: list[dict]) -> bool:
+                  failures: list[dict], args) -> bool:
     last = {}
     for item in rows:
         if "event_id" in item:
@@ -123,6 +140,19 @@ def condition_met(condition: str, rows: list[dict], alerts: list[dict],
         ]
         retry_rows = [item for item in failures if item.get("state") == "retry"]
         return bool(pending_rows or retry_rows)
+    if condition == "retry-bound":
+        if any(item.get("state") in {"uploaded", "failed"} for item in rows):
+            return False
+        if not any(item.get("state") == "retry" for item in failures):
+            return False
+        count = len(retry_payload_ids(failures))
+        return args.min_distinct_payloads <= count <= args.max_distinct_payloads
+    if condition == "failure-pattern":
+        if not args.failure_pattern:
+            return False
+        return any(
+            args.failure_pattern in (item.get("error") or "") for item in failures
+        )
     raise SystemExit(f"unknown condition: {condition}")
 
 
@@ -133,28 +163,72 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--failures", default=None)
     parser.add_argument(
         "--condition",
-        choices=("uploaded-all", "any-failed", "failed-all", "all-final", "pending-retry"),
+        choices=(
+            "uploaded-all",
+            "any-failed",
+            "failed-all",
+            "all-final",
+            "pending-retry",
+            "retry-bound",
+            "failure-pattern",
+        ),
         required=True,
     )
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--interval", type=float, default=0.5)
+    parser.add_argument("--failure-pattern")
+    parser.add_argument("--max-distinct-payloads", type=int)
+    parser.add_argument("--min-distinct-payloads", type=int, default=1)
+    parser.add_argument("--settle-seconds", type=float, default=0.0)
     args = parser.parse_args(argv[1:])
+    if args.condition == "retry-bound":
+        if args.max_distinct_payloads is None:
+            fail("--condition retry-bound requires --max-distinct-payloads")
+        if args.min_distinct_payloads < 1:
+            fail("--min-distinct-payloads must be >= 1")
+        if args.max_distinct_payloads < args.min_distinct_payloads:
+            fail("--max-distinct-payloads must be >= --min-distinct-payloads")
+        if args.settle_seconds < 0:
+            fail("--settle-seconds must be >= 0")
+    if args.condition == "failure-pattern" and not args.failure_pattern:
+        fail("--condition failure-pattern requires --failure-pattern")
 
     started = time.monotonic()
     rows: list[dict] = []
     alerts: list[dict] = []
     failures: list[dict] = []
+    stable_signature = None
+    stable_since = None
     while True:
         alerts = read_payload_events(args.alerts)
         rows = read_jsonl(args.state)
         failures = read_jsonl(args.failures) if args.failures else []
-        if condition_met(args.condition, rows, alerts, failures):
-            print(
-                f"wait_state: condition {args.condition!r} met after "
-                f"{time.monotonic() - started:.1f}s ({len(rows)} state rows, "
-                f"{len(failures)} failure-log rows, {len(alerts)} payload alerts)"
-            )
-            return 0
+        if condition_met(args.condition, rows, alerts, failures, args):
+            if args.condition == "retry-bound" and args.settle_seconds > 0:
+                signature = tuple(sorted(retry_payload_ids(failures)))
+                now = time.monotonic()
+                if signature != stable_signature:
+                    stable_signature = signature
+                    stable_since = now
+                elif stable_since is not None and now - stable_since >= args.settle_seconds:
+                    print(
+                        f"wait_state: condition {args.condition!r} met and stable for "
+                        f"{args.settle_seconds:.1f}s after "
+                        f"{time.monotonic() - started:.1f}s ({len(rows)} state rows, "
+                        f"{len(failures)} failure-log rows, {len(alerts)} payload alerts, "
+                        f"distinct retry payloads={len(signature)})"
+                    )
+                    return 0
+            else:
+                print(
+                    f"wait_state: condition {args.condition!r} met after "
+                    f"{time.monotonic() - started:.1f}s ({len(rows)} state rows, "
+                    f"{len(failures)} failure-log rows, {len(alerts)} payload alerts)"
+                )
+                return 0
+        else:
+            stable_signature = None
+            stable_since = None
         if time.monotonic() - started >= args.timeout:
             print(f"timed out waiting for {args.condition}: state={args.state}", file=sys.stderr)
             print(f"alerts={args.alerts} payload_events={len(alerts)}", file=sys.stderr)

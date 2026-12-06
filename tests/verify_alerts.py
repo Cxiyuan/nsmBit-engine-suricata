@@ -20,10 +20,10 @@ It asserts, per 01-需求说明.md §16.2-16.4 and 02-功能规划.md 附 E:
     upload_status and a consistent bucket/key/s3 path;
   * evidence source is explicit: UDP/packet-level alerts are
     payload_source=packet with the current packet payload bytes; TCP
-    stream/state alerts are payload_source=stream with the reassembled
-    to-server stream bytes from the stream base (stream_direction=to_server);
-    only when both sources are empty is payload_source=none and
-    upload_status=no_payload;
+    stream/state alerts are payload_source=stream with the reassembled stream
+    in the direction the rule inspected (stream_direction), not the alert
+    packet's flowflags when the two disagree; only when both sources are empty
+    is payload_source=none and upload_status=no_payload;
   * packet evidence is byte-identical to the current-packet application payload
     (including >4 KiB jumbo); stream evidence is byte-identical to the
     manifest's reassembled stream, not a single packet and not an arrival-order
@@ -32,7 +32,14 @@ It asserts, per 01-需求说明.md §16.2-16.4 and 02-功能规划.md 附 E:
   * retransmission/out-of-order behaviour follows what Suricata actually
     alerts on (one stream inspection per flow), not a fabricated duplicate;
   * capped stream evidence sets payload_truncated=true and stores exactly the
-    configured number of bytes from the stream base;
+    configured number of bytes from the stream base; the matched token may be
+    inside the retained window (stream_limit) or beyond the cap
+    (stream_limit_after_cap, where the token must NOT be present);
+  * an app-layer STATE_MATCH can be raised on a server ACK (to_client packet)
+    while the rule inspected the to_server request stream.  The reverse-ACK
+    case requires the request evidence (method/URI token), match_type=state,
+    and stream_direction=to_server; it fails (never skips) if the alert lands
+    elsewhere or the response/None is stored instead.
   * flow-timeout and to_client alerts are raised on Suricata's pseudo packet
     (pkt_src contains "stream (flow timeout)", pcap_cnt=0) and carry the
     reassembled stream (gaps rendered as "[N bytes missing]");
@@ -103,6 +110,7 @@ ALERT_REQUIRED = [
 ]
 PAYLOAD_SOURCES = {"packet", "stream", "none"}
 STREAM_DIRECTIONS = {"to_server", "to_client", "unknown"}
+MATCH_TYPES = {"packet", "stream", "state", "flow_timeout"}
 ALLOWED_PROTOS = {"TCP", "UDP", "ICMP"}
 
 
@@ -211,6 +219,11 @@ def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
     source = item["payload_source"]
     if source not in PAYLOAD_SOURCES:
         fail(f"{ctx}: payload_source must be packet/stream/none, got {source!r}")
+    if "match_type" in item and item["match_type"] not in MATCH_TYPES:
+        fail(
+            f"{ctx}: match_type must be one of {sorted(MATCH_TYPES)}, "
+            f"got {item['match_type']!r}"
+        )
     truncated = item.get("payload_truncated", False)
     if not isinstance(truncated, bool):
         fail(f"{ctx}: payload_truncated must be a boolean when present")
@@ -719,53 +732,83 @@ def main(argv: list[str]) -> int:
         if len(objects) != 100:
             fail(f"{label}: expected 100 payload objects, got {len(objects)}")
 
-    if args.case == "stream_limit":
+    if args.case in {"stream_limit", "stream_limit_after_cap"}:
         limit_case = case.get("stream_limit")
         if not isinstance(limit_case, dict):
-            fail("stream_limit: manifest is missing the stream_limit cap metadata")
+            fail(f"{args.case}: manifest is missing the stream_limit cap metadata")
         limit = limit_case.get("limit")
         if not is_int(limit) or limit <= 0:
-            fail(f"stream_limit: invalid cap in manifest: {limit!r}")
+            fail(f"{args.case}: invalid cap in manifest: {limit!r}")
         full = expected_bytes(limit_case["full_stream"])
-        prefix = expected_bytes("stream_limit_prefix")
+        prefix = expected_bytes(
+            "stream_limit_prefix"
+            if args.case == "stream_limit"
+            else "stream_limit_after_cap_prefix"
+        )
         if len(full) <= limit:
             fail(
-                f"stream_limit: fixture stream is only {len(full)} bytes; it must exceed "
+                f"{args.case}: fixture stream is only {len(full)} bytes; it must exceed "
                 f"the {limit}-byte cap"
             )
         if prefix != full[:limit]:
-            fail("stream_limit: manifest prefix is not the stream base up to the cap")
-        stream_alerts = by_sid.get(sids["stream_limit"], [])
+            fail(f"{args.case}: manifest prefix is not the stream base up to the cap")
+        stream_alerts = by_sid.get(sids["stream_limit" if args.case == "stream_limit"
+                                            else "stream_limit_after_cap"], [])
         if len(stream_alerts) != 1:
-            fail(f"stream_limit: expected 1 alert, got {len(stream_alerts)}")
+            fail(f"{args.case}: expected 1 alert, got {len(stream_alerts)}")
         item = stream_alerts[0]
         if item["payload_source"] != "stream":
-            fail("stream_limit: capped evidence must be payload_source=stream")
+            fail(f"{args.case}: capped evidence must be payload_source=stream")
         if item.get("payload_truncated") is not True:
-            fail("stream_limit: evidence reaching the cap must set payload_truncated=true")
+            fail(f"{args.case}: evidence reaching the cap must set payload_truncated=true")
         if item.get("stream_direction") != "to_server":
-            fail("stream_limit: stream_direction must be to_server")
+            fail(f"{args.case}: stream_direction must be to_server")
         data = objects[item["payload_id"]]
         if len(data) > limit:
-            fail(
-                f"stream_limit: stored {len(data)} bytes, above the {limit}-byte cap"
-            )
+            fail(f"{args.case}: stored {len(data)} bytes, above the {limit}-byte cap")
         if len(data) != limit:
             fail(
-                f"stream_limit: truncation must store exactly the cap ({limit} bytes), "
+                f"{args.case}: truncation must store exactly the cap ({limit} bytes), "
                 f"got {len(data)}"
             )
         if item["payload_size"] != limit:
-            fail(
-                f"stream_limit: payload_size {item['payload_size']} != cap {limit}"
-            )
+            fail(f"{args.case}: payload_size {item['payload_size']} != cap {limit}")
         if data != prefix:
-            fail("stream_limit: stored bytes are not the stream base prefix")
+            fail(f"{args.case}: stored bytes are not the stream base prefix")
         if data == full:
-            fail("stream_limit: the full stream was stored despite the cap")
+            fail(f"{args.case}: the full stream was stored despite the cap")
         token = limit_case["token"].encode("ascii")
-        if token not in data:
-            fail("stream_limit: retained prefix does not contain the hit token")
+        token_offset = limit_case.get("token_offset")
+        if not is_int(token_offset) or token_offset < 0:
+            fail(f"{args.case}: invalid token_offset in manifest: {token_offset!r}")
+        token_inside = token_offset < limit
+        if bool(limit_case.get("token_inside_cap", token_inside)) != token_inside:
+            fail(
+                f"{args.case}: manifest token_inside_cap disagrees with "
+                f"token_offset={token_offset} and limit={limit}"
+            )
+        if token_inside:
+            # The token is inside the retained window; this case proves the
+            # evidence can still locate a match that fell inside the cap.
+            if token not in data:
+                fail(f"{args.case}: retained prefix does not contain the in-cap hit token")
+        else:
+            # Token-after-cap: detection matched beyond the cap, but the stored
+            # stream window must not contain it.  This is the explicit boundary
+            # that stream evidence does not always locate the hit token.
+            if token in full[:limit]:
+                fail(f"{args.case}: invalid fixture; token is inside the retained prefix")
+            if token in data:
+                fail(
+                    f"{args.case}: evidence contains the hit token even though it starts "
+                    f"at offset {token_offset}, beyond the {limit}-byte cap"
+                )
+            if token not in full:
+                fail(f"{args.case}: invalid fixture; token is not in the full stream")
+        print(
+            f"{args.case}: token_offset={token_offset} cap={limit} "
+            f"token_inside_cap={token_inside}"
+        )
 
     if args.case == "flow_timeout":
         meta = case.get("flow_timeout")
@@ -858,6 +901,82 @@ def main(argv: list[str]) -> int:
         if meta["http_method"].encode("ascii") not in http_bytes:
             fail("app_state: HTTP evidence does not contain the http.method token")
 
+    if args.case == "ack_state":
+        meta = case.get("ack_state")
+        if not isinstance(meta, dict):
+            fail("ack_state: manifest is missing the reverse-ACK metadata")
+
+        items = by_sid.get(sids["ack_state"], [])
+        if len(items) != 1:
+            fail(f"ack_state: expected 1 alert, got {len(items)}")
+        item = items[0]
+        if item["proto"] != "TCP":
+            fail(f"ack_state: alert proto must be TCP, got {item['proto']!r}")
+        if item.get("app_proto") != "http":
+            fail(
+                "ack_state: alert must report app_proto=http (proves the "
+                f"app-layer state match), got {item.get('app_proto')!r}"
+            )
+
+        # The whole point of this case is that the alert packet is the server
+        # ACK (to_client) while the inspected stream is the request.  If the
+        # alert lands on the request packet or the flow-timeout pseudo packet,
+        # this fixture did not exercise the reverse-direction path: fail rather
+        # than silently passing a different placement.
+        assert_wire_packet(item, "ack_state")
+        if item.get("direction") != meta.get("expected_packet_direction", "to_client"):
+            fail(
+                "ack_state: the alert packet direction is "
+                f"{item.get('direction')!r}, not the expected to_client server ACK. "
+                "This fixture did not exercise the reverse-direction STATE_MATCH path; "
+                "the path is NOT covered by this run (this is a hard failure, not a skip)."
+            )
+
+        if item.get("match_type") != "state":
+            fail(
+                "ack_state: match_type must be 'state' for an app-layer STATE_MATCH, "
+                f"got {item.get('match_type')!r}; without it the packet direction would "
+                "be mistaken for the inspected direction"
+            )
+        if item["payload_source"] != "stream":
+            fail(
+                "ack_state: the rule inspected the to_server stream, so evidence must be "
+                f"payload_source=stream, got {item['payload_source']!r} (no_payload or "
+                "packet evidence is wrong here)"
+            )
+        if item.get("stream_direction") != meta.get("expected_stream_direction", "to_server"):
+            fail(
+                "ack_state: stream_direction must be the inspected to_server direction, "
+                f"got {item.get('stream_direction')!r}"
+            )
+        if item.get("payload_truncated") is not False:
+            fail("ack_state: a short request stream must not be marked truncated")
+        stream_offset = item.get("stream_offset")
+        if not is_int(stream_offset) or stream_offset < 0:
+            fail(f"ack_state: invalid stream_offset: {stream_offset!r}")
+
+        data = objects[item["payload_id"]]
+        request = expected_bytes("ack_state_request")
+        if data != request:
+            fail(
+                "ack_state: evidence is not the inspected request stream; the response "
+                f"or another stream was selected (got {len(data)} bytes)"
+            )
+        method = meta["http_method"].encode("ascii")
+        token = meta["http_token"].encode("ascii")
+        if method not in data:
+            fail("ack_state: request evidence does not contain the http.method token")
+        if token not in data:
+            fail("ack_state: request evidence does not contain the http.uri token")
+        response_token = meta["response_token"].encode("ascii")
+        if response_token in data:
+            fail("ack_state: evidence contains the server response bytes, not the request")
+        print(
+            "ack_state: reverse-ACK STATE_MATCH verified "
+            f"(packet direction=to_client, stream_direction=to_server, match_type=state, "
+            f"{len(data)} request bytes)"
+        )
+
     if args.case == "to_client":
         items = by_sid.get(sids["to_client"], [])
         if len(items) != 1:
@@ -939,6 +1058,7 @@ def main(argv: list[str]) -> int:
                 "payload_source": item["payload_source"],
                 "payload_truncated": bool(item.get("payload_truncated", False)),
                 "stream_direction": item.get("stream_direction"),
+                "match_type": item.get("match_type"),
                 "upload_status": item["upload_status"],
                 "pkt_src": item.get("pkt_src"),
                 "pcap_cnt": item.get("pcap_cnt"),
