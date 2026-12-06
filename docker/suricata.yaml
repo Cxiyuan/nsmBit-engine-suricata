@@ -83,6 +83,19 @@ stream:
   reassembly:
     memcap: 256mb
     depth: 1mb
-    toserver-chunk-size: 2560
-    toclient-chunk-size: 2560
-    randomize-chunk-size: yes
+    # 0 = raw-reassembly limit check always passes.  Suricata 8.0.8
+    # src/stream-tcp-reassemble.c:920-972 StreamTcpReassembleRawCheckLimit()
+    # returns true when chunk_size <= (last_ack_abs - raw_progress), so with 0
+    # raw inspection is not delayed until 2560 bytes have accumulated or the
+    # flow times out.  With 2560 short TCP flows were only inspected on the
+    # "stream (flow timeout)" pseudo packet, which has no payload; 0 is the
+    # setting intended to keep TCP alerts on the current packet (with payload).
+    # Cost: raw reassembly/detection is attempted on essentially every data
+    # packet, which is the most expensive reassembly setting.  1G throughput
+    # has NOT been validated; run a load test before production use.
+    toserver-chunk-size: 0
+    toclient-chunk-size: 0
+    # Keep the 0 deterministic.  Randomization scales the configured value by
+    # +/- randomize-chunk-range% (a no-op for 0), but disabling it removes any
+    # doubt about which chunk size the engine actually uses.
+    randomize-chunk-size: no
