@@ -1,0 +1,40 @@
+# nsmBit Suricata payload uploader sidecar.
+#
+# Reads the engine spool (read-only), verifies content-addressed payload
+# objects and uploads them to S3/MinIO.  Credentials are supplied only through
+# runtime env/Secrets.  Runs as non-root UID/GID 10001, shared with the engine
+# image so spool files stay group-readable instead of world-readable.
+#
+# python:3.12-slim manifest-list digest pinned from Docker Hub
+# (digest verified 2026-12-06; same base used by engine-zeek uploader).
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY src/uploader/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+RUN (getent group 10001 >/dev/null || groupadd --gid 10001 nsmbit) \
+    && (getent passwd 10001 >/dev/null || useradd --uid 10001 --gid 10001 --system \
+        --no-create-home --shell /usr/sbin/nologin nsmbit) \
+    && mkdir -p /var/lib/suricata/state \
+    && chown -R 10001:10001 /var/lib/suricata/state \
+    && chmod 0750 /var/lib/suricata/state
+
+COPY src/uploader/uploader.py /usr/local/bin/nsmbit-suricata-uploader
+RUN chmod 0755 /usr/local/bin/nsmbit-suricata-uploader
+
+ENV SPOOL_DIR=/var/lib/suricata/spool \
+    STATE_DIR=/var/lib/suricata/state \
+    S3_BUCKET=nsmbit-alerts \
+    S3_PREFIX=suricata \
+    CHECK_REMOTE=true \
+    DELETE_AFTER_UPLOAD=false \
+    UPLOAD_MAX_ATTEMPTS=0 \
+    POLL_INTERVAL=5
+
+USER 10001:10001
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["python3", "-u", "/usr/local/bin/nsmbit-suricata-uploader"]
