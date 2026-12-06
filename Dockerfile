@@ -26,7 +26,6 @@ RUN dnf -y install epel-release dnf-plugins-core \
         automake \
         cbindgen \
         clang \
-        curl \
         diffutils \
         dpdk-devel \
         elfutils-libelf-devel \
