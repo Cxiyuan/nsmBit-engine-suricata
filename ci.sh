@@ -30,6 +30,13 @@
 #         Data-plane layout: $SPOOL_DIR/alerts.jsonl + $SPOOL_DIR/payloads/<sha256>.
 #         A control-plane $SPOOL_DIR/.plugin-ready marker is allowed (it is not
 #         an alert source; it proves plugin initialization).
+#       - evidence source per alert: payload_source=packet (current packet
+#         application payload), payload_source=stream (reassembled to-server
+#         stream evidence from the stream base, with stream_direction and
+#         payload_truncated), or payload_source=none (both empty, no object).
+#         The stream cap is configurable through EVIDENCE_STREAM_MAX_BYTES; the
+#         stream_limit case below runs only when the plugin source references
+#         that env name, otherwise the gap is reported explicitly.
 #       - object index from S3_BUCKET/S3_PREFIX (NSMBIT_MINIO_BUCKET/
 #         NSMBIT_MINIO_PREFIX accepted as aliases); key = <prefix><sha256>.
 #       - plugin is the only alert writer; no EVE/fast/stats/http/dns/tls/flow/
@@ -349,7 +356,7 @@ printf 'unwritable-state exit code: %s\n' "$state_ro_rc"
 section "Generate deterministic TEST-NET fixtures (pcaps, rules, manifest)"
 python3 tests/fixtures/make_fixtures.py "$FIXTURES"
 [ -s "$MANIFEST" ] || fail "fixture manifest is missing"
-for pcap in basic stream jumbo stress negative; do
+for pcap in basic stream stream_limit jumbo stress negative; do
     [ -s "$FIXTURES/$pcap.pcap" ] || fail "fixture pcap is missing: $pcap.pcap"
 done
 [ -s "$FIXTURES/rules.rules" ] || fail "fixture rules are missing"
@@ -377,6 +384,8 @@ assert_file_contains "$OUT/configcheck/output.log" "successfully loaded" \
 # ---------------------------------------------------------------------------
 run_engine_case() {
     local case_name="$1"
+    shift
+    local extra_args=("$@")
     local dir="$OUT/engine-$case_name"
     rm -rf "$dir"
     mkdir -p "$dir/spool" "$dir/logs"
@@ -393,6 +402,7 @@ run_engine_case() {
         -e SPOOL_DIR=/spool -e NSMBIT_SPOOL_DIR=/spool \
         -e S3_BUCKET="$BUCKET" -e NSMBIT_MINIO_BUCKET="$BUCKET" \
         -e S3_PREFIX="$PREFIX" -e NSMBIT_MINIO_PREFIX="$PREFIX" \
+        "${extra_args[@]}" \
         "$ENGINE_IMAGE" -r "/fixtures/${case_name}.pcap" \
         -S /fixtures/rules.rules \
         -l /var/log/suricata \
@@ -422,6 +432,35 @@ run_engine_case() {
 
 run_engine_case basic
 run_engine_case stream
+# Stream-evidence cap: only runnable when the plugin actually exposes the
+# EVIDENCE_STREAM_MAX_BYTES setting.  The fixture and verifier are always
+# generated; when the setting is absent this is an explicit coverage gap, not a
+# silent pass, and must be closed before SUR-1 acceptance.
+STREAM_LIMIT_BYTES="$(python3 -c \
+    'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["cases"]["stream_limit"]["stream_limit"]["limit"])' \
+    "$MANIFEST")"
+[ -n "$STREAM_LIMIT_BYTES" ] || fail "stream_limit cap is missing from the fixture manifest"
+if grep -Rqs 'EVIDENCE_STREAM_MAX_BYTES' src/plugin; then
+    run_engine_case stream_limit -e "EVIDENCE_STREAM_MAX_BYTES=${STREAM_LIMIT_BYTES}"
+else
+    section "UNCOVERED: stream evidence cap (EVIDENCE_STREAM_MAX_BYTES)"
+    printf '%s\n' \
+        "The plugin source does not reference EVIDENCE_STREAM_MAX_BYTES." \
+        "stream_limit.pcap (1024-byte to-server stream, token at offset 100) and" \
+        "its manifest prefix expectation are generated, but truncation is NOT" \
+        "executed. This is an explicit uncovered point, not a pass: stream" \
+        "evidence truncation and payload_truncated=true remain unverified."
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        printf '%s\n' \
+            '### UNCOVERED: stream evidence cap' \
+            '' \
+            'The plugin source does not reference `EVIDENCE_STREAM_MAX_BYTES`.' \
+            'The `stream_limit.pcap` fixture and its prefix expectation were generated,' \
+            'but stream-evidence truncation / `payload_truncated=true` was **not** executed.' \
+            'This is a coverage gap and must be closed before SUR-1 acceptance.' \
+            >>"$GITHUB_STEP_SUMMARY"
+    fi
+fi
 run_engine_case jumbo
 run_engine_case stress
 run_engine_case negative

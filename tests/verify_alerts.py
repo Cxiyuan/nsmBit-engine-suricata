@@ -11,17 +11,28 @@ only (no container, no network):
         --manifest tests/fixtures/generated/manifest.json \
         --bucket nsmbit-suricata-alerts --prefix suricata/
 
-It asserts, per 01-需求说明.md §16 and 02-功能规划.md 附 E:
+It asserts, per 01-需求说明.md §16.2-16.4 and 02-功能规划.md 附 E:
   * only alerts.jsonl is a data-plane output; no EVE/fast/stats/http/dns/tls/
     flow/fileinfo/anomaly/unified2 files exist in the Suricata log directory;
   * exactly the expected number of lines, each event_type=alert, schema
     complete and EVE-alert compatible;
   * no payload-less alert creates an object; payload alerts carry a pending
     upload_status and a consistent bucket/key/s3 path;
-  * each payload object is byte-identical to the expected current-packet
-    application payload (including >4 KiB jumbo and stream-current-packet);
+  * evidence source is explicit: UDP/packet-level alerts are
+    payload_source=packet with the current packet payload bytes; TCP
+    stream/state alerts are payload_source=stream with the reassembled
+    to-server stream bytes from the stream base (stream_direction=to_server);
+    only when both sources are empty is payload_source=none and
+    upload_status=no_payload;
+  * packet evidence is byte-identical to the current-packet application payload
+    (including >4 KiB jumbo); stream evidence is byte-identical to the
+    manifest's reassembled stream, not a single packet and not an arrival-order
+    concatenation;
   * same-packet multi alerts share one object with distinct event ids;
-  * retransmitted/out-of-order packets are independent, never concatenated;
+  * retransmission/out-of-order behaviour follows what Suricata actually
+    alerts on (one stream inspection per flow), not a fabricated duplicate;
+  * capped stream evidence sets payload_truncated=true and stores exactly the
+    configured number of bytes from the stream base;
   * spool contains no unexpected files and no temporary payload files.
 """
 
@@ -63,6 +74,7 @@ TOP_REQUIRED = [
     "pcap_cnt",
     "schema_version",
     "event_id",
+    "payload_source",
     "payload_size",
     "upload_status",
     "alert",
@@ -76,6 +88,8 @@ ALERT_REQUIRED = [
     "severity",
     "action",
 ]
+PAYLOAD_SOURCES = {"packet", "stream", "none"}
+STREAM_DIRECTIONS = {"to_server", "to_client", "unknown"}
 
 
 def fail(message: str) -> "NoReturn":
@@ -163,6 +177,25 @@ def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
         fail(f"{ctx}: direction must be to_server/to_client/unknown, got {item['direction']!r}")
     if not is_int(item["pcap_cnt"]) or item["pcap_cnt"] < 0:
         fail(f"{ctx}: pcap_cnt must be a non-negative integer in pcap mode")
+    source = item["payload_source"]
+    if source not in PAYLOAD_SOURCES:
+        fail(f"{ctx}: payload_source must be packet/stream/none, got {source!r}")
+    truncated = item.get("payload_truncated", False)
+    if not isinstance(truncated, bool):
+        fail(f"{ctx}: payload_truncated must be a boolean when present")
+    if source == "stream":
+        if "payload_truncated" not in item:
+            fail(f"{ctx}: stream evidence must carry payload_truncated")
+        if item.get("stream_direction") not in STREAM_DIRECTIONS:
+            fail(
+                f"{ctx}: stream evidence must carry stream_direction "
+                f"(to_server/to_client/unknown), got {item.get('stream_direction')!r}"
+            )
+    else:
+        if "stream_direction" in item:
+            fail(f"{ctx}: stream_direction is only valid for payload_source=stream")
+        if truncated:
+            fail(f"{ctx}: payload_truncated must be false for payload_source={source}")
     size = item["payload_size"]
     if not is_int(size) or size < 0:
         fail(f"{ctx}: payload_size must be a non-negative integer")
@@ -189,13 +222,20 @@ def validate_alert(item: dict, number: int, bucket: str, prefix: str) -> None:
     if not isinstance(alert["action"], str) or not alert["action"]:
         fail(f"{ctx}.alert: action must be a non-empty string")
 
-    if size == 0:
+    if source == "none":
+        if size != 0:
+            fail(f"{ctx}: payload_source=none requires payload_size=0, got {size}")
         if status != "no_payload":
-            fail(f"{ctx}: zero-length payload must use upload_status=no_payload, got {status!r}")
+            fail(f"{ctx}: no evidence must use upload_status=no_payload, got {status!r}")
         for key in ("payload_id", "payload_sha256", "minio_bucket", "minio_key", "payload_minio_path"):
             if key in item:
                 fail(f"{ctx}: no_payload alert must omit '{key}'")
     else:
+        if size == 0:
+            fail(
+                f"{ctx}: payload_source={source} requires non-empty evidence; "
+                "both sources empty must be payload_source=none"
+            )
         if status != "pending":
             fail(f"{ctx}: alert written by the engine must be pending, got {status!r}")
         payload_id = item.get("payload_id")
@@ -369,7 +409,9 @@ def main(argv: list[str]) -> int:
         if base64.b64decode(meta["b64"]) != data:
             fail(f"case {args.case}: object {sha} bytes differ from the expected fixture payload")
 
-    # Exact expected alert multiset: (sid, payload sha or None, ports, proto).
+    # Exact expected alert multiset, including the evidence source contract:
+    # (sid, payload sha or None, ports, proto, payload_source, truncated,
+    #  stream_direction).
     def alert_key(item: dict):
         return (
             item["alert"]["signature_id"],
@@ -377,6 +419,9 @@ def main(argv: list[str]) -> int:
             item["src_port"],
             item["dest_port"],
             item["proto"],
+            item["payload_source"],
+            bool(item.get("payload_truncated", False)),
+            item.get("stream_direction"),
         )
 
     expected_counter: Counter = Counter()
@@ -384,24 +429,33 @@ def main(argv: list[str]) -> int:
         payload_name = item["payload"]
         sha = payload_meta[payload_name]["sha256"] if payload_name else None
         expected_counter[
-            (item["sid"], sha, item["src_port"], item["dst_port"], item["proto"])
+            (
+                item["sid"],
+                sha,
+                item["src_port"],
+                item["dst_port"],
+                item["proto"],
+                item["payload_source"],
+                bool(item.get("payload_truncated", False)),
+                item.get("stream_direction"),
+            )
         ] += 1
     actual_counter = Counter(alert_key(item) for item in alerts)
     if actual_counter != expected_counter:
         missing = expected_counter - actual_counter
         extra = actual_counter - expected_counter
         fail(
-            f"case {args.case}: unexpected alert multiset; "
-            f"missing={dict(missing)} extra={dict(extra)}"
+            f"case {args.case}: unexpected alert multiset (sid/sha/ports/proto/"
+            f"source/truncated/stream_direction); missing={dict(missing)} extra={dict(extra)}"
         )
 
     by_sid: dict[int, list[dict]] = {}
     for item in alerts:
         by_sid.setdefault(item["alert"]["signature_id"], []).append(item)
 
-    # Payload alerts must reference the exact current-packet bytes.
+    # Every non-empty evidence object must match payload_size and its own sha.
     for item in alerts:
-        if item["payload_size"] == 0:
+        if item["payload_source"] == "none":
             continue
         data = objects[item["payload_id"]]
         if len(data) != item["payload_size"]:
@@ -413,11 +467,47 @@ def main(argv: list[str]) -> int:
             fail(f"event {item['event_id']}: payload_id is not the object sha256")
 
     sids = manifest["rules_sids"]
+
+    def expected_bytes(name: str) -> bytes:
+        return base64.b64decode(payload_meta[name]["b64"])
+
     if args.case == "basic":
-        # Same packet, two rules: one shared content object, distinct events.
+        # UDP is a packet-level hit: current datagram payload, marked packet.
+        udp = by_sid.get(sids["udp_hit"], [])
+        if len(udp) != 1:
+            fail(f"basic: expected 1 UDP alert, got {len(udp)}")
+        if udp[0]["payload_source"] != "packet":
+            fail("basic: UDP alert must be payload_source=packet")
+        if "stream_direction" in udp[0]:
+            fail("basic: packet evidence must not carry stream_direction")
+        if objects[udp[0]["payload_id"]] != expected_bytes("udp_hit"):
+            fail("basic: UDP object is not the current datagram payload")
+
+        # TCP single-packet rule: Suricata inspects the stream, so the evidence
+        # is the reassembled to-server stream from its base.
+        single = by_sid.get(sids["tcp_single"], [])
+        if len(single) != 1:
+            fail(f"basic: expected 1 TCP single alert, got {len(single)}")
+        if single[0]["payload_source"] != "stream":
+            fail("basic: TCP single alert must be payload_source=stream")
+        if single[0].get("stream_direction") != "to_server":
+            fail("basic: TCP single stream_direction must be to_server")
+        if single[0].get("payload_truncated") is not False:
+            fail("basic: TCP single evidence must not be truncated")
+        if objects[single[0]["payload_id"]] != expected_bytes("stream_single"):
+            fail("basic: TCP single object is not the reassembled to-server stream")
+        if b"TCP_SINGLE_TOKEN" not in objects[single[0]["payload_id"]]:
+            fail("basic: TCP single evidence does not contain the hit token")
+
+        # Same stream inspection, two rules: one shared object, distinct events.
         multi = by_sid.get(sids["multi_a"], []) + by_sid.get(sids["multi_b"], [])
         if len(multi) != 2:
             fail(f"basic: expected 2 same-packet alerts, got {len(multi)}")
+        for item in multi:
+            if item["payload_source"] != "stream":
+                fail("basic: multi-alert evidence must be payload_source=stream")
+            if item.get("stream_direction") != "to_server":
+                fail("basic: multi-alert stream_direction must be to_server")
         if multi[0]["payload_id"] != multi[1]["payload_id"]:
             fail("basic: same-packet alerts must share one content-addressed object")
         if multi[0]["flow_id"] != multi[1]["flow_id"]:
@@ -426,41 +516,61 @@ def main(argv: list[str]) -> int:
             fail("basic: same-packet alerts must have distinct event_id values")
         if len({item["alert"]["signature_id"] for item in multi}) != 2:
             fail("basic: same-packet alerts must come from two different sids")
+        if objects[multi[0]["payload_id"]] != expected_bytes("stream_multi"):
+            fail("basic: multi object is not the reassembled to-server stream")
+        if b"MULTI_ALERT_TOKEN" not in objects[multi[0]["payload_id"]]:
+            fail("basic: multi evidence does not contain the hit token")
 
-        # Retransmitted packet: two independent alerts, one object, no merge.
+        # Retransmission: Suricata inspects the resulting stream once.  Do not
+        # manufacture a second alert that the engine does not emit.
         retx = by_sid.get(sids["retx"], [])
-        if len(retx) != 2:
-            fail(f"basic: expected 2 retransmission alerts, got {len(retx)}")
-        if len({item["event_id"] for item in retx}) != 2:
-            fail("basic: retransmission alerts must have distinct event_id values")
-        if len({item["payload_id"] for item in retx}) != 1:
-            fail("basic: identical retransmitted bytes must map to one content object")
-        retx_bytes = base64.b64decode(payload_meta["retx"]["b64"])
-        if objects[retx[0]["payload_id"]] != retx_bytes:
-            fail("basic: retransmission object is not exactly the packet payload")
+        if len(retx) != 1:
+            fail(
+                f"basic: expected 1 retransmission alert (one stream inspection), "
+                f"got {len(retx)}"
+            )
+        if retx[0]["payload_source"] != "stream":
+            fail("basic: retransmission alert must be payload_source=stream")
+        retx_bytes = objects[retx[0]["payload_id"]]
+        if retx_bytes != expected_bytes("stream_retx"):
+            fail("basic: retransmission evidence is not the reassembled stream")
+        if retx_bytes == expected_bytes("stream_retx") * 2:
+            fail("basic: retransmission evidence was duplicated/concatenated")
+        if b"RETX_PAYLOAD_TOKEN" not in retx_bytes:
+            fail("basic: retransmission evidence does not contain the hit token")
 
-        # Out-of-order: the saved object is the second segment, not a merge.
+        # Out-of-order: the evidence is the reassembled to-server stream in
+        # sequence order (seg1 then seg2), not the first-arriving segment.
         ooo = by_sid.get(sids["ooo"], [])
         if len(ooo) != 1:
             fail(f"basic: expected 1 out-of-order alert, got {len(ooo)}")
+        if ooo[0]["payload_source"] != "stream":
+            fail("basic: out-of-order alert must be payload_source=stream")
+        if ooo[0].get("stream_direction") != "to_server":
+            fail("basic: out-of-order stream_direction must be to_server")
         ooo_bytes = objects[ooo[0]["payload_id"]]
-        seg1 = base64.b64decode(payload_meta["ooo_seg1"]["b64"])
-        seg2 = base64.b64decode(payload_meta["ooo_seg2"]["b64"])
-        if ooo_bytes != seg2:
-            fail("basic: out-of-order alert did not store the current packet payload")
-        if ooo_bytes in (seg1, seg1 + seg2):
-            fail("basic: out-of-order payload was concatenated or took the wrong segment")
-        for name, data in objects.items():
-            if data in (seg1, seg1 + seg2):
-                fail(
-                    f"basic: spool object {name} is the first segment or a concatenation; "
-                    "only the current triggering packet payload may be stored"
-                )
+        seg1 = expected_bytes("ooo_seg1")
+        seg2 = expected_bytes("ooo_seg2")
+        if ooo_bytes != expected_bytes("stream_ooo"):
+            fail(
+                "basic: out-of-order evidence is not the sequence-order reassembled "
+                "to-server stream"
+            )
+        if ooo_bytes in (seg1, seg2, seg2 + seg1):
+            fail(
+                "basic: out-of-order evidence took a single segment or the arrival-order "
+                "concatenation instead of the reassembled stream"
+            )
+        if b"OOO_PAYLOAD_TOKEN" not in ooo_bytes:
+            fail("basic: out-of-order evidence does not contain the hit token")
 
-        # No-payload hit (pure SYN): explicit no_payload, no empty object.
+        # No-payload hit (pure SYN): both sources are empty, so no_payload with
+        # payload_source=none and no empty object.
         syn = by_sid.get(sids["syn_no_payload"], [])
         if len(syn) != 1:
             fail(f"basic: expected 1 no-payload SYN alert, got {len(syn)}")
+        if syn[0]["payload_source"] != "none":
+            fail("basic: SYN alert must be payload_source=none")
         if syn[0]["payload_size"] != 0 or syn[0]["upload_status"] != "no_payload":
             fail("basic: SYN alert must be payload_size=0 and upload_status=no_payload")
         if "payload_id" in syn[0] or "minio_key" in syn[0]:
@@ -470,40 +580,97 @@ def main(argv: list[str]) -> int:
         stream_alerts = by_sid.get(sids["tcp_stream"], [])
         if len(stream_alerts) != 1:
             fail(f"stream: expected exactly 1 stream alert, got {len(stream_alerts)}")
-        data = objects[stream_alerts[0]["payload_id"]]
-        seg1 = base64.b64decode(payload_meta["stream_seg1"]["b64"])
-        seg2 = base64.b64decode(payload_meta["stream_seg2"]["b64"])
-        if data != seg2:
+        item = stream_alerts[0]
+        if item["payload_source"] != "stream":
+            fail("stream: TCP stream alert must be payload_source=stream")
+        if item.get("stream_direction") != "to_server":
+            fail("stream: stream_direction must be to_server")
+        if item.get("payload_truncated") is not False:
+            fail("stream: a small stream must not be marked truncated")
+        data = objects[item["payload_id"]]
+        seg1 = expected_bytes("stream_seg1")
+        seg2 = expected_bytes("stream_seg2")
+        if data != expected_bytes("stream_boundary"):
             fail(
-                "stream: TCP stream alert must store the current triggering packet's "
-                "application payload (second segment), not the reassembled buffer"
+                "stream: TCP stream alert must store the reassembled to-server stream "
+                "from the stream base"
             )
-        if data == seg1 + seg2 or data == seg1:
-            fail("stream: alert payload was reassembled/concatenated instead of current-packet")
-        for name, stored in objects.items():
-            if stored in (seg1, seg1 + seg2):
-                fail(
-                    f"stream: spool object {name} is the first segment or the reassembled "
-                    "stream; only the current triggering packet payload may be stored"
-                )
+        if data in (seg1, seg2):
+            fail("stream: alert stored one segment instead of the reassembled stream")
+        if b"CROSS_BOUNDARY_TOKEN" not in data:
+            fail("stream: reassembled evidence does not contain the cross-boundary token")
 
     if args.case == "jumbo":
         jumbo = by_sid.get(sids["jumbo"], [])
         if len(jumbo) != 1:
             fail(f"jumbo: expected 1 alert, got {len(jumbo)}")
+        if jumbo[0]["payload_source"] != "packet":
+            fail("jumbo: UDP alert must be payload_source=packet")
         size = jumbo[0]["payload_size"]
         if size <= 4096:
             fail(f"jumbo: payload_size {size} does not prove the absence of a 4 KiB cap")
-        if size != len(base64.b64decode(payload_meta["jumbo"]["b64"])):
+        if size != len(expected_bytes("jumbo")):
             fail("jumbo: payload_size does not match the 6000-byte fixture payload")
+        if objects[jumbo[0]["payload_id"]] != expected_bytes("jumbo"):
+            fail("jumbo: packet evidence is not the full 6000-byte datagram payload")
 
     if args.case == "stress":
         if len(alerts) != 100:
             fail(f"stress: expected 100 alert lines, got {len(alerts)}")
+        if any(item["payload_source"] != "packet" for item in alerts):
+            fail("stress: every stress alert must be payload_source=packet")
         if len({item["payload_id"] for item in alerts}) != 100:
             fail("stress: expected 100 distinct content objects")
         if len(objects) != 100:
             fail(f"stress: expected 100 payload objects, got {len(objects)}")
+
+    if args.case == "stream_limit":
+        limit_case = case.get("stream_limit")
+        if not isinstance(limit_case, dict):
+            fail("stream_limit: manifest is missing the stream_limit cap metadata")
+        limit = limit_case.get("limit")
+        if not is_int(limit) or limit <= 0:
+            fail(f"stream_limit: invalid cap in manifest: {limit!r}")
+        full = expected_bytes(limit_case["full_stream"])
+        prefix = expected_bytes("stream_limit_prefix")
+        if len(full) <= limit:
+            fail(
+                f"stream_limit: fixture stream is only {len(full)} bytes; it must exceed "
+                f"the {limit}-byte cap"
+            )
+        if prefix != full[:limit]:
+            fail("stream_limit: manifest prefix is not the stream base up to the cap")
+        stream_alerts = by_sid.get(sids["stream_limit"], [])
+        if len(stream_alerts) != 1:
+            fail(f"stream_limit: expected 1 alert, got {len(stream_alerts)}")
+        item = stream_alerts[0]
+        if item["payload_source"] != "stream":
+            fail("stream_limit: capped evidence must be payload_source=stream")
+        if item.get("payload_truncated") is not True:
+            fail("stream_limit: evidence reaching the cap must set payload_truncated=true")
+        if item.get("stream_direction") != "to_server":
+            fail("stream_limit: stream_direction must be to_server")
+        data = objects[item["payload_id"]]
+        if len(data) > limit:
+            fail(
+                f"stream_limit: stored {len(data)} bytes, above the {limit}-byte cap"
+            )
+        if len(data) != limit:
+            fail(
+                f"stream_limit: truncation must store exactly the cap ({limit} bytes), "
+                f"got {len(data)}"
+            )
+        if item["payload_size"] != limit:
+            fail(
+                f"stream_limit: payload_size {item['payload_size']} != cap {limit}"
+            )
+        if data != prefix:
+            fail("stream_limit: stored bytes are not the stream base prefix")
+        if data == full:
+            fail("stream_limit: the full stream was stored despite the cap")
+        token = limit_case["token"].encode("ascii")
+        if token not in data:
+            fail("stream_limit: retained prefix does not contain the hit token")
 
     strict = []
     for item in alerts:
@@ -513,6 +680,9 @@ def main(argv: list[str]) -> int:
                 "sid": item["alert"]["signature_id"],
                 "payload_id": item.get("payload_id"),
                 "payload_size": item["payload_size"],
+                "payload_source": item["payload_source"],
+                "payload_truncated": bool(item.get("payload_truncated", False)),
+                "stream_direction": item.get("stream_direction"),
                 "upload_status": item["upload_status"],
                 "src": f"{item['src_ip']}:{item['src_port']}",
                 "dst": f"{item['dest_ip']}:{item['dest_port']}",
