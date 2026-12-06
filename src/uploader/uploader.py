@@ -837,7 +837,18 @@ def _remote_get(client: object, cfg: Config, key: str) -> bytes:
         body.close()
 
 
-def _remote_content_matches(head: dict, key: str, cfg: Config, local_path: str,
+def _local_payload_path(cfg: Config, payload_id: str) -> str:
+    """Single source of truth for the local spool object path.
+
+    ``payload_id`` is the content's SHA-256 digest, never a filesystem path.
+    The spooled object always lives at ``cfg.payload_dir/<payload_id>``; every
+    reader of the local payload must construct the path through this helper so
+    the digest can never be mistaken for a path.
+    """
+    return os.path.join(cfg.payload_dir, payload_id)
+
+
+def _remote_content_matches(head: dict, key: str, cfg: Config, payload_id: str,
                             expected_size: int) -> bool:
     """Verify remote object content equals the local spool object.
 
@@ -846,13 +857,19 @@ def _remote_content_matches(head: dict, key: str, cfg: Config, local_path: str,
     uploaded.  Size is still compared first to avoid a large transfer for a
     mismatched object.  Only on a real content match is the event marked
     uploaded; a mismatch is retried later and never marked uploaded.
+
+    ``payload_id`` is the content digest; the local path is derived from
+    ``cfg.payload_dir`` so callers never pass an id where a path is expected.
     """
     if int(head.get("ContentLength", -1)) != expected_size:
         return False
+    local_path = _local_payload_path(cfg, payload_id)
     try:
         size, expected_sha = _sha256_file(local_path)
     except OSError as exc:
-        raise PermanentError(f"cannot read local payload for comparison: {exc}") from exc
+        raise PermanentError(
+            f"cannot read local payload {local_path} for comparison: {exc}"
+        ) from exc
     if size != expected_size:
         return False
     try:
@@ -881,13 +898,13 @@ def _sha256_file(path: str) -> tuple[int, str]:
 
 
 def _verify_local(cfg: Config, payload_id: str, expected_size: int) -> str:
-    path = os.path.join(cfg.payload_dir, payload_id)
+    path = _local_payload_path(cfg, payload_id)
     if not os.path.isfile(path):
-        raise PermanentError("local payload missing")
+        raise PermanentError(f"local payload missing: {path}")
     try:
         size, digest = _sha256_file(path)
     except OSError as exc:
-        raise PermanentError(f"local payload unreadable: {exc}") from exc
+        raise PermanentError(f"local payload unreadable: {path}: {exc}") from exc
     if size != expected_size:
         raise PermanentError(f"local payload size mismatch: {size} != {expected_size}")
     if digest != payload_id:
@@ -996,7 +1013,7 @@ def _process_job(cfg: Config, client: object, state: StateStore, failures: Failu
     # or disagrees do we fetch the object and recompute its SHA-256; the event is
     # never marked uploaded on a size-only or metadata-only match.
     if not _remote_matches(head, job.payload_size, job.digest):
-        if not _remote_content_matches(head, key, cfg, path, job.payload_size):
+        if not _remote_content_matches(head, key, cfg, job.payload_id, job.payload_size):
             raise TransientError("remote content after upload does not match local spool object")
 
     _mark_uploaded(cfg, state, job)
